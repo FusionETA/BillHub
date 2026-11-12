@@ -200,6 +200,32 @@ people in itself and, when it does not, the `WAZZOCR_URL` to send them to.
 With no `WAZZOCR_URL` set the page says to ask an administrator rather than
 offering a dead link.
 
+### Columns on the bills list
+
+**Columns** shows and hides them, and each row has a handle for dragging them
+into another order. Both are remembered per browser, and the **export follows
+what is on screen** — so an export made for checking bank details carries
+exactly those columns, in that order.
+
+Two storage rules, which exist because both cases have already happened:
+
+- What is stored for visibility is which columns are **hidden**, not which are
+  shown, so a column added later still appears for somebody who had already
+  saved a choice.
+- The order is stored as the whole list of keys. A key that is no longer a
+  column is dropped on read; a column missing from a saved order is put back
+  **beside the neighbour it has in the default**, not appended — a new column
+  arriving at the far right of a wide table is indistinguishable from one that
+  never shipped.
+
+The tick box and the Mark button are pinned to the ends and are not offered:
+they are controls, not data.
+
+The default order runs Entity, From, Status, Reference, Date, Due date, Paid,
+Due, then the three bank columns. What is owed sits beside when it was due;
+the bank details go last because they are checked as a set, in their own pass,
+and they are the three widest columns in the table.
+
 ### Contact groups
 
 The Bills list has a **Contact group** filter, fed from Xero's own contact

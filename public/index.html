@@ -205,7 +205,7 @@
 <body>
   <div id="root"></div>
   <script type="text/babel" data-presets="react">
-    const { useState, useEffect, useRef, useCallback } = React;
+    const { useState, useEffect, useRef, useCallback, useMemo } = React;
 
     /* ---------- API client ---------- */
     // Every call is same-origin and cookie-authenticated. A 401 means the
@@ -539,16 +539,20 @@
       { key: 'reference', label: 'Reference', width: 196, sort: 'reference' },
       { key: 'date',      label: 'Date',      width: 100, sort: 'date' },
       { key: 'dueDate',   label: 'Due date',  width: 104, sort: 'dueDate' },
-      // Beside the amount on purpose: bank, account and amount are the three
-      // values that must not be wrong, and they are checked as a set.
+      // What is owed sits next to when it was due, because "how much is left
+      // and was it due last month" is one question. The bank details follow
+      // at the end: they are checked as a set, in their own pass, and they
+      // are the three widest columns in the table.
+      { key: 'paid',      label: 'Paid',      width: 96,  sort: 'paid', align: 'right' },
+      { key: 'out',       label: 'Due',       width: 100, sort: 'outstanding', align: 'right' },
       { key: 'bankName',  label: 'Bank name', width: 190 },
       { key: 'bankAcct',  label: 'Bank acc no', width: 150 },
       { key: 'email',     label: 'Supplier email', width: 210 },
-      { key: 'paid',      label: 'Paid',      width: 96,  sort: 'paid', align: 'right' },
-      { key: 'out',       label: 'Due',       width: 100, sort: 'outstanding', align: 'right' },
-      { key: 'files',     label: 'Files',     width: 58,  sort: 'files', align: 'center' },
       { key: 'action',    label: '',          width: 110, min: 80 }
     ];
+
+    // This is the order out of the box. Anybody can drag it into another one
+    // from the Columns menu, and that is remembered — see useColumnOrder.
     // The box each cell sits in. Defined once beside the column list so a
     // column's width, label and alignment stay in one place; anything that
     // depends on the row itself goes on the element inside it.
@@ -565,7 +569,6 @@
       email:     { minWidth: 0, ...Ellip },
       paid:      { textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: 'var(--text-muted)' },
       out:       { textAlign: 'right', fontVariantNumeric: 'tabular-nums', fontWeight: 700, color: 'var(--text-heading)' },
-      files:     { textAlign: 'center', color: 'var(--text-muted)', fontSize: 12 },
       action:    { textAlign: 'right' }
     };
 
@@ -587,33 +590,105 @@
       bankAcct:  { head: ['Bank acc no'], get: (r, f) => [r.bankAccount ? f.asText(r.bankAccount) : f.esc('NOT SET')] },
       email:     { head: ['Supplier email'], get: (r, f) => [f.esc(r.supplierEmail || 'NOT SET')] },
       paid:      { head: ['Paid'],        get: (r, f) => [f.esc(r.paidFmt)] },
-      out:       { head: ['Due', 'Currency'], get: (r, f) => [f.esc(r.outFmt), f.esc(r.currency || '')] },
-      files:     { head: ['Files'],       get: (r, f) => [f.esc(r.filesFmt)] }
+      out:       { head: ['Due', 'Currency'], get: (r, f) => [f.esc(r.outFmt), f.esc(r.currency || '')] }
     };
 
     // Which columns to show, the way Xero offers it. Only the data columns are
     // listed: the tick box and the action button are controls, and a table you
     // can hide the Mark button from is a bug report.
-    function ColumnPicker({ hidden, onToggle, onReset }) {
+    function ColumnPicker({ columns, hidden, onToggle, onReset, onReorder, onResetOrder }) {
       const [open, setOpen] = useState(false);
       const ref = useClickOutside(open, () => setOpen(false));
-      const choosable = BILL_COLUMNS.filter(c => !ALWAYS_ON.includes(c.key));
+      const choosable = columns.filter(c => !ALWAYS_ON.includes(c.key));
       const offCount = hidden.length;
+
+      // Dragging, on pointer events rather than HTML5 drag-and-drop.
+      //
+      // Native dnd gives a ghost image nobody can style, fires dragover forty
+      // times a second, and does nothing at all on a touch screen. Pointer
+      // events are the same three handlers on every input and work on a phone.
+      //
+      // The list reorders as the pointer crosses each row rather than on
+      // release, so the answer to "where will it land" is on screen the whole
+      // time. The row being dragged keeps its key, so React moves the element
+      // instead of rebuilding it and the checkbox state travels with it.
+      const [dragging, setDragging] = useState(null);
+      const listRef = useRef(null);
+      // Read inside a window listener that is bound once per drag, so it must
+      // not close over a stale list.
+      const live = useRef({ dragging: null, keys: [] });
+      live.current = { dragging, keys: choosable.map(c => c.key) };
+
+      // Where the pointer IS, not which row it was last seen entering.
+      //
+      // pointerenter was the obvious handler and the wrong one: the list
+      // reorders under the pointer as it goes, so a quick drag crosses rows
+      // without entering them and the row lands short of where it was let go.
+      // Asking which row contains the pointer cannot miss, however fast it
+      // moves or however far the rows have shifted.
+      //
+      // Bound to the window rather than the list: a drag wanders outside the
+      // menu and has to keep tracking, and it has to end there too.
+      useEffect(() => {
+        if (!dragging) return;
+        const move = (e) => {
+          const list = listRef.current;
+          const held = live.current.dragging;
+          if (!list || !held) return;
+          for (const el of list.children) {
+            const key = el.dataset.key;
+            if (!key || key === held) continue;
+            const b = el.getBoundingClientRect();
+            if (e.clientY >= b.top && e.clientY <= b.bottom) {
+              const keys = live.current.keys.slice();
+              const from = keys.indexOf(held);
+              const to = keys.indexOf(key);
+              if (from < 0 || to < 0) return;
+              keys.splice(to, 0, keys.splice(from, 1)[0]);
+              onReorder(keys);
+              return;
+            }
+          }
+        };
+        const stop = () => setDragging(null);
+        window.addEventListener('pointermove', move);
+        window.addEventListener('pointerup', stop);
+        window.addEventListener('pointercancel', stop);
+        return () => {
+          window.removeEventListener('pointermove', move);
+          window.removeEventListener('pointerup', stop);
+          window.removeEventListener('pointercancel', stop);
+        };
+      }, [dragging, onReorder]);
+
       return <div ref={ref} style={{ position: 'relative' }}>
         <Button variant="outline" size="sm" onClick={() => setOpen(o => !o)}>
           Columns{offCount ? ' · ' + offCount + ' hidden' : ''}
         </Button>
-        {open && <div style={{ position: 'absolute', zIndex: 70, top: 'calc(100% + 6px)', right: 0, width: 250, background: 'var(--surface-card)', border: '1px solid var(--border-subtle)', borderRadius: 12, boxShadow: 'var(--shadow-lg)', padding: 10 }}>
-          <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '.06em', textTransform: 'uppercase', color: 'var(--text-muted)', padding: '4px 8px 8px' }}>Show columns</div>
+        {open && <div style={{ position: 'absolute', zIndex: 70, top: 'calc(100% + 6px)', right: 0, width: 268, background: 'var(--surface-card)', border: '1px solid var(--border-subtle)', borderRadius: 12, boxShadow: 'var(--shadow-lg)', padding: 10 }}>
+          <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '.06em', textTransform: 'uppercase', color: 'var(--text-muted)', padding: '4px 8px 2px' }}>Show columns</div>
+          <div style={{ fontSize: 11.5, color: 'var(--text-muted)', padding: '0 8px 8px', lineHeight: 1.5 }}>Drag the handle to reorder.</div>
+          <div ref={listRef}>
           {choosable.map(c => {
             const on = !hidden.includes(c.key);
-            return <label key={c.key} className="feta-hover" style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '7px 8px', borderRadius: 8, cursor: 'pointer', fontSize: 13.5, fontWeight: 600, color: 'var(--text-body)' }}>
-              <Checkbox checked={on} onChange={() => onToggle(c.key)} />
-              <span style={{ ...Ellip }}>{c.label}</span>
-            </label>;
+            const held = dragging === c.key;
+            return <div key={c.key} data-key={c.key} className="feta-hover"
+              style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '6px 8px', borderRadius: 8, fontSize: 13.5, fontWeight: 600, color: 'var(--text-body)', background: held ? 'var(--neutral-50)' : 'none', opacity: dragging && !held ? .75 : 1 }}>
+              {/* touchAction none, or a drag on a phone scrolls the menu
+                  instead of moving the row. */}
+              <span onPointerDown={(e) => { e.preventDefault(); setDragging(c.key); }}
+                title="Drag to reorder"
+                style={{ cursor: held ? 'grabbing' : 'grab', touchAction: 'none', color: 'var(--text-subtle)', fontSize: 13, lineHeight: 1, padding: '2px 1px', flex: '0 0 auto', userSelect: 'none' }}>⠿</span>
+              <label style={{ display: 'flex', alignItems: 'center', gap: 10, flex: 1, minWidth: 0, cursor: 'pointer' }}>
+                <Checkbox checked={on} onChange={() => onToggle(c.key)} />
+                <span style={{ ...Ellip }}>{c.label}</span>
+              </label>
+            </div>;
           })}
+          </div>
           <div style={{ borderTop: '1px solid var(--border-subtle)', marginTop: 6, paddingTop: 8, display: 'flex', alignItems: 'center', gap: 10, padding: '8px 8px 2px' }}>
             <span style={{ fontSize: 11.5, color: 'var(--text-muted)', flex: 1 }}>The export follows these.</span>
+            <button onClick={onResetOrder} style={{ border: 'none', background: 'none', fontSize: 12, fontWeight: 700, color: 'var(--text-link)', cursor: 'pointer', padding: 0 }}>Reset order</button>
             <button onClick={onReset} style={{ border: 'none', background: 'none', fontSize: 12, fontWeight: 700, color: 'var(--text-link)', cursor: 'pointer', padding: 0 }}>Show all</button>
           </div>
         </div>}
@@ -642,6 +717,68 @@
       }, []);
       const toggle = (key) => save(hidden.includes(key) ? hidden.filter(k => k !== key) : hidden.concat(key));
       return { hidden, toggle, save };
+    }
+
+    const COLUMN_ORDER_STORE = 'billhub.bills.columnOrder';
+
+    // The column order, as a list of keys, remembered per browser.
+    //
+    // Stored as what somebody dragged it into rather than as a diff from the
+    // default, because the default is allowed to change and a diff against a
+    // list that has moved underneath it produces an order nobody chose.
+    //
+    // An empty list means "never dragged", which is how resetting works and
+    // why a fresh browser follows whatever the default has become.
+    function useColumnOrder() {
+      const [order, setOrder] = useState(() => {
+        try {
+          const saved = JSON.parse(localStorage.getItem(COLUMN_ORDER_STORE) || '[]');
+          return Array.isArray(saved) ? saved.filter(k => typeof k === 'string') : [];
+        } catch { return []; }
+      });
+      const save = useCallback((next) => {
+        setOrder(next);
+        try { localStorage.setItem(COLUMN_ORDER_STORE, JSON.stringify(next)); } catch { /* not worth failing over */ }
+      }, []);
+      return { order, save, reset: () => save([]) };
+    }
+
+    // The saved order merged with the columns that actually exist.
+    //
+    // Two things this has to survive, both of which have already caught the
+    // hidden-columns list: a key that is no longer a column (Files was one),
+    // and a column added after somebody saved an order. The first is dropped.
+    // The second is put back beside the neighbour it had in the default —
+    // appending it to the end instead would hide a new column at the far
+    // right of a wide table, which is indistinguishable from not shipping it.
+    //
+    // The tick box and the action button are pinned to the ends. They are
+    // controls, not data, and a row whose Mark button has been dragged into
+    // the middle is a bug report.
+    function orderColumns(order) {
+      const movable = BILL_COLUMNS.filter(c => !ALWAYS_ON.includes(c.key));
+      const first = BILL_COLUMNS.filter(c => c.key === 'sel');
+      const last = BILL_COLUMNS.filter(c => c.key === 'action');
+      if (!order || !order.length) return BILL_COLUMNS;
+
+      const by = new Map(movable.map(c => [c.key, c]));
+      const out = [];
+      const seen = new Set();
+      for (const k of order) {
+        const c = by.get(k);
+        if (c && !seen.has(k)) { out.push(c); seen.add(k); }
+      }
+      movable.forEach((c, i) => {
+        if (seen.has(c.key)) return;
+        let at = 0;
+        for (let j = i - 1; j >= 0; j -= 1) {
+          const prev = out.findIndex(x => x.key === movable[j].key);
+          if (prev >= 0) { at = prev + 1; break; }
+        }
+        out.splice(at, 0, c);
+        seen.add(c.key);
+      });
+      return first.concat(out, last);
     }
     const COLUMN_GAP = 8;       // between columns
     const ROW_PAD_X = 16;       // each side of a row
@@ -1122,7 +1259,11 @@
       const [sort, setSort] = useState('date');
       const [dir, setDir] = useState('desc');
       const hiddenCols = useHiddenColumns();
-      const visibleColumns = BILL_COLUMNS.filter(c => !hiddenCols.hidden.includes(c.key));
+      const colOrder = useColumnOrder();
+      // Ordered first, then narrowed to what is shown — so the grid template
+      // and the cells a row emits are built from one list in one order.
+      const orderedColumns = useMemo(() => orderColumns(colOrder.order), [colOrder.order]);
+      const visibleColumns = orderedColumns.filter(c => !hiddenCols.hidden.includes(c.key));
       const cols = useColumnWidths(visibleColumns);
 
       // What goes inside a cell. Keyed by column so the row emits exactly the
@@ -1161,7 +1302,6 @@
                 title="No email held. CIMB's bulk payment with email advice requires one and would reject this line; Hong Leong's file does not.">—</span>;
           case 'paid': return r.paidFmt;
           case 'out': return r.outFmt;
-          case 'files': return r.filesFmt;
           case 'action': return <React.Fragment>
             {r.hasAction && <button className="feta-hover" disabled={busy}
               onClick={() => (r.uiStatus === 'payment' ? setPayFor([r]) : runAction(r.uiStatus === 'draft' ? 'submit' : 'approve', [r.id]))}
@@ -1179,10 +1319,9 @@
         dueDate: ['soonest first', 'latest first'],
         paid: ['smallest first', 'largest first'],
         outstanding: ['smallest first', 'largest first'],
-        files: ['fewest first', 'most first'],
         status: ['drafts first', 'paid first']
       };
-      const sortedCol = BILL_COLUMNS.find(c => c.sort === sort);
+      const sortedCol = orderedColumns.find(c => c.sort === sort);
       const sortLabel = 'Sorted by ' + (sortedCol ? sortedCol.label.toLowerCase() : 'bill date')
         + ', ' + (SORT_WORDS[sort] || ['A to Z', 'Z to A'])[dir === 'asc' ? 0 : 1];
 
@@ -1404,7 +1543,9 @@
           <Button variant="outline" size="sm" onClick={() => runSync(false)} style={syncing ? { opacity: .6, pointerEvents: 'none' } : null}>
             {syncing ? 'Syncing…' : 'Sync Xero'}
           </Button>
-          <ColumnPicker hidden={hiddenCols.hidden} onToggle={hiddenCols.toggle} onReset={() => hiddenCols.save([])} />
+          <ColumnPicker columns={orderedColumns} hidden={hiddenCols.hidden}
+            onToggle={hiddenCols.toggle} onReset={() => hiddenCols.save([])}
+            onReorder={colOrder.save} onResetOrder={colOrder.reset} />
           <Button variant="outline" size="sm" onClick={exportCsv} style={rows.length ? null : { opacity: .5, pointerEvents: 'none' }}>Export</Button>
         </div>
 
