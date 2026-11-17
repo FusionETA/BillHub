@@ -91,7 +91,53 @@ function check(name, ok, detail) {
   const byContact = await req('GET', '/api/bills?contact=' + encodeURIComponent('Simon Chim'), { cookie });
   check('contact filter works', byContact.body.rows.length === 2, byContact.body.rows.length);
 
+  // ── A filter too long to be a URL ─────────────────────────────────────────
+  // Ayu Borneo keep a Xero contact per premises, so "every Tenaga Nasional
+  // account" is a couple of hundred names. At about fifty characters each
+  // once encoded that is nine kilobytes of query string, which nginx refuses
+  // with a 414 before the server ever sees it. The same filter has to work
+  // sent as a body.
+  const sameAsGet = await req('POST', '/api/bills/search', { cookie, body: { contact: ['Simon Chim'] } });
+  check('the POST sibling answers the same as the GET',
+    sameAsGet.status === 200 && sameAsGet.body.page.total === byContact.body.page.total,
+    { post: sameAsGet.body.page, get: byContact.body.page });
+  check('and returns the whole view, not just rows',
+    Array.isArray(sameAsGet.body.stats) && Array.isArray(sameAsGet.body.statusTabs),
+    Object.keys(sameAsGet.body));
+
+  // The shape the browser actually falls back to: hundreds of names, one of
+  // which is real. A query string of these would be refused upstream.
+  const crowd = Array.from({ length: 300 }, (_, i) => `Tenaga Nasional Berhad - Premises ${i} Hostel (New)`);
+  const asQuery = crowd.map((n) => 'contact=' + encodeURIComponent(n)).join('&');
+  check('a selection that size really is too long for a URL', asQuery.length > 8192, asQuery.length);
+  const big = await req('POST', '/api/bills/search', { cookie, body: { contact: crowd.concat('Simon Chim') } });
+  check('a few hundred contacts in the body is fine',
+    big.status === 200 && big.body.page.total === byContact.body.page.total,
+    { status: big.status, total: big.body.page && big.body.page.total });
+
+  // Past the cap it is refused, not quietly trimmed. A filter that silently
+  // drops its tail answers with fewer bills than exist, and nobody can see
+  // that by looking at the list.
+  const absurd = await req('POST', '/api/bills/search', { cookie,
+    body: { contact: Array.from({ length: 5001 }, (_, i) => 'Supplier ' + i) } });
+  check('a filter past the cap is refused rather than trimmed',
+    absurd.status === 400 && /5000/.test(absurd.body.error || ''), absurd.status);
+
+  // Entities travel comma-joined in a URL and as a list in a body; both have
+  // to mean the same thing, or the fallback quietly widens the filter.
+  const entByBody = await req('POST', '/api/bills/search', { cookie, body: { entities: ['tenant-abkj'] } });
+  check('entities as a list match entities as a comma string',
+    entByBody.body.page.total === byEntity.body.page.total,
+    { body: entByBody.body.page.total, query: byEntity.body.page.total });
+
+  // The other filters have to survive the move too, or the fallback returns a
+  // different answer the moment a date range is also set.
+  const datedBody = await req('POST', '/api/bills/search', { cookie,
+    body: { dateType: 'due', dateFrom: '2026-09-01', dateTo: '2026-09-20' } });
+
   const byDate = await req('GET', '/api/bills?dateType=due&dateFrom=2026-09-01&dateTo=2026-09-20', { cookie });
+  check('a date range means the same in the body', datedBody.body.rows.length === byDate.body.rows.length,
+    { body: datedBody.body.rows.length, query: byDate.body.rows.length });
   check('due-date range filter works', byDate.body.rows.length === 6, byDate.body.rows.map(r => r.dueFmt));
 
   const byRange = await req('GET', '/api/bills?amountFrom=5000&amountTo=15000', { cookie });

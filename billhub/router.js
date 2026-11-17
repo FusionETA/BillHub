@@ -48,9 +48,14 @@ function fail(res, err, fallback = 500) {
      .json({ error: err.message, ...(xeroAuth ? { needsXeroReconnect: true } : {}) });
 }
 
-// Turn the query string into the filter object the model understands.
+// Turn a request's parameters into the filter object the model understands.
+//
+// Reads a query string or a JSON body indifferently, because the same filter
+// arrives both ways — see the POST beside the list route for why.
 function filtersFrom(query) {
-  const tenantIds = String(query.entities || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const tenantIds = Array.isArray(query.entities)
+    ? query.entities.map((s) => String(s).trim()).filter(Boolean)
+    : String(query.entities || '').split(',').map((s) => s.trim()).filter(Boolean);
   return {
     status: query.status || 'all',
     tenantIds,
@@ -71,16 +76,30 @@ function filtersFrom(query) {
   };
 }
 
-router.get('/', async (req, res) => {
+// An upper bound on the WHERE clause, well past any real selection — the
+// largest contact list in this deployment is about thirteen hundred.
+//
+// Refused rather than truncated. Quietly dropping the contacts past a limit
+// would answer with fewer bills than there are, and a short list of bills is
+// the one wrong answer this screen must never give: nobody can tell by
+// looking that something is missing from it.
+const MAX_CONTACT_FILTER = 5000;
+
+async function listBills(req, res, params) {
   const accountId = needAccount(req, res); if (!accountId) return;
   try {
-    const filters = filtersFrom(req.query);
-    const limit = Math.min(Number(req.query.limit) || 100, 500);
-    const offset = Math.max(Number(req.query.offset) || 0, 0);
+    const filters = filtersFrom(params);
+    if (filters.contact.length > MAX_CONTACT_FILTER) {
+      return res.status(400).json({
+        error: `That is ${filters.contact.length} suppliers in one filter, past the ${MAX_CONTACT_FILTER} this can ask for at once. Narrow it with the entity or date filters.`
+      });
+    }
+    const limit = Math.min(Number(params.limit) || 100, 500);
+    const offset = Math.max(Number(params.offset) || 0, 0);
     // Unknown column names fall back to the default rather than erroring: a
     // stale bookmark should show you bills, not a 400.
-    const sort = bills.SORTS[req.query.sort] ? req.query.sort : 'date';
-    const dir = String(req.query.dir).toLowerCase() === 'asc' ? 'asc' : 'desc';
+    const sort = bills.SORTS[params.sort] ? params.sort : 'date';
+    const dir = String(params.dir).toLowerCase() === 'asc' ? 'asc' : 'desc';
 
     const wazzocrAccountId = await grantSource.connectionsAccountId(accountId);
     const [rows, meta, counts, stats, entityRows, lastSynced] = await Promise.all([
@@ -131,7 +150,24 @@ router.get('/', async (req, res) => {
     console.error('[bills] list failed:', err.message);
     fail(res, err);
   }
-});
+}
+
+router.get('/', (req, res) => listBills(req, res, req.query));
+
+// The same list, with the filter in the body.
+//
+// A URL cannot hold a large selection of suppliers. Ayu Borneo have a contact
+// per premises, so "every Tenaga Nasional account" is a couple of hundred
+// names, and at about fifty characters each once encoded that is nine
+// kilobytes of query string — past nginx's 8k header buffer, which refuses it
+// with a 414 before Node sees the request at all. Raising that buffer only
+// moves the number at which the same thing happens again.
+//
+// A POST is the honest shape for a filter too big to be a URL. It reads
+// rather than writes, so it is a sibling of the GET and not a replacement:
+// ordinary requests stay GETs, and the browser falls back to this only when
+// the query string it has built is too long to send.
+router.post('/search', (req, res) => listBills(req, res, req.body || {}));
 
 // Rename an organisation's code, or take it out of Bills Hub entirely. Excluding
 // one stops it being synced and hides it everywhere — the soft counterpart to

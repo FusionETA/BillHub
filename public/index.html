@@ -1372,7 +1372,25 @@
         if (dAmountFrom) qs.set('amountFrom', dAmountFrom);
         if (dAmountTo) qs.set('amountTo', dAmountTo);
 
-        api.get('/api/bills?' + qs.toString())
+        // A long filter cannot go in a URL.
+        //
+        // Ayu Borneo keep a Xero contact per premises, so "every Tenaga
+        // Nasional account" is a couple of hundred names — about fifty
+        // characters each once encoded, which is nine kilobytes of query
+        // string. nginx refuses that with a 414 before the server sees it,
+        // and the list came back as "Could not load bills" with no hint that
+        // the selection was the cause.
+        //
+        // 4000 rather than the 8192 nginx actually allows: the limit is on
+        // the whole request line plus headers, cookies included, and leaving
+        // half of it spare is cheaper than discovering the margin was thin.
+        const url = '/api/bills?' + qs.toString();
+        const req = url.length > 4000
+          ? api.post('/api/bills/search', Object.fromEntries(
+              [...qs.keys()].map(k => [k, k === 'contact' ? qs.getAll(k) : qs.get(k)])))
+          : api.get(url);
+
+        req
           .then(d => { if (!cancelled) { setData(d); setError(null); } })
           .catch(e => { if (!cancelled) setError(e.message); })
           .finally(() => { if (!cancelled) setLoading(false); });

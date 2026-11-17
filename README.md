@@ -200,6 +200,27 @@ people in itself and, when it does not, the `WAZZOCR_URL` to send them to.
 With no `WAZZOCR_URL` set the page says to ask an administrator rather than
 offering a dead link.
 
+### A filter too long for a URL
+
+The bills list is `GET /api/bills`, with the supplier filter as repeated
+`?contact=` parameters. Ayu Borneo keep a Xero contact per premises, so
+"every Tenaga Nasional account" is a couple of hundred names — about fifty
+characters each once encoded, which is nine kilobytes of query string. nginx
+refuses that with a **414** before Node sees the request, and the screen said
+only "Could not load bills".
+
+`POST /api/bills/search` is the same handler with the filter in the body. The
+browser builds the query string as before and falls back to the POST when the
+URL passes 4000 characters — half of nginx's 8k, because the limit covers the
+whole request line and its headers, cookies included.
+
+Raising `large_client_header_buffers` would have moved the number at which the
+same thing happens again, so it is not the fix and is not needed.
+
+A filter of more than 5000 suppliers is **refused**, not trimmed. Quietly
+dropping the tail would answer with fewer bills than exist, and nobody can
+tell by looking at a list that something is missing from it.
+
 ### Columns on the bills list
 
 **Columns** shows and hides them, and each row has a handle for dragging them
