@@ -75,6 +75,29 @@ function payeeBank(b) {
   };
 }
 
+function accountCell(rawLines, currency) {
+  const lines = (rawLines || []).map((l) => ({
+    description: l.description || '',
+    code: l.account_code || '',
+    name: l.account_name || '',
+    amount: money(l.line_amount)
+  }));
+  const label = (l) => (l.code ? [l.code, l.name].filter(Boolean).join(' ') : 'No account');
+  const distinct = [...new Set(lines.map(label))];
+  let accountKind = 'none';
+  let accountText = '';
+  if (lines.length) {
+    accountKind = distinct.length === 1 ? 'single' : 'multi';
+    accountText = distinct.length === 1 ? distinct[0] : `Multiple (${distinct.length})`;
+  }
+  return {
+    accountKind,
+    accountText,
+    accountLines: lines.map((l) => ({ ...l, account: label(l) })),
+    accountCurrency: currency || ''
+  };
+}
+
 function billRow(b) {
   const status = STATUS_STYLE[b.ui_status] || STATUS_STYLE.draft;
   const due = b.due_date ? new Date(b.due_date) : null;
@@ -112,6 +135,10 @@ function billRow(b) {
 
     // Optional columns. Always sent, shown only when switched on, so turning
     // one on is instant rather than another request.
+    // Which Xero account each line was coded to. A bill on one account shows
+    // it outright; a bill on several shows "Multiple" and the breakdown opens
+    // from it. Empty until the bill has been read with its lines.
+    ...accountCell(b.lines, b.currency_code),
     bankName: bank.text,
     bankOk: bank.ok,
     bankKind: bank.kind,

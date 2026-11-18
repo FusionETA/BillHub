@@ -176,6 +176,8 @@ async function list(accountId, wazzocrAccountId, filters = {}, { limit = 100, of
       LIMIT ? OFFSET ?`,
     [wazzocrAccountId, ...params, Number(limit), Number(offset)]
   );
+  const lines = await linesFor(accountId, rows.map((r) => r.id));
+  for (const r of rows) r.lines = lines.get(r.id) || [];
   return rows;
 }
 
@@ -303,7 +305,7 @@ async function getManyByIds(accountId, ids = []) {
 // whole statement, and with it whatever the caller was part-way through. Xero's
 // documented maxima are not reliable (Reference is documented as 255 and comes
 // back longer), so cut to fit rather than trusting the source.
-const WIDTHS = { invoice_number: 255, reference: 500, contact_name: 255, currency_code: 8, xero_status: 16 };
+const WIDTHS = { line_description: 500, account_code: 32, invoice_number: 255, reference: 500, contact_name: 255, currency_code: 8, xero_status: 16 };
 
 function fit(value, column) {
   if (value == null) return null;
@@ -380,6 +382,77 @@ async function upsertFromXero(accountId, tenantId, inv, { isInterco = false, att
       isInterco ? 1 : 0, datetime(inv.UpdatedDateUTC)
     ]
   );
+
+  // Line items arrive only when the list is not summaryOnly. When they are
+  // absent the lines already stored are left alone: replacing them with
+  // nothing would blank the Account column on every summary read.
+  if (Array.isArray(inv.LineItems)) await replaceLines(accountId, tenantId, inv);
+}
+
+async function replaceLines(accountId, tenantId, inv) {
+  const num = (v) => (v == null || v === '' ? 0 : Number(v));
+  const row = await db.getOne(
+    'SELECT id FROM bills WHERE account_id = ? AND xero_tenant_id = ? AND xero_invoice_id = ?',
+    [accountId, tenantId, inv.InvoiceID]
+  );
+  if (!row) return;
+  await db.transaction(async (conn) => {
+    await conn.execute('DELETE FROM bill_lines WHERE bill_id = ?', [row.id]);
+    let n = 0;
+    for (const li of inv.LineItems) {
+      n += 1;
+      await conn.execute(
+        `INSERT INTO bill_lines (bill_id, line_no, description, account_code, line_amount, tax_amount)
+         VALUES (?,?,?,?,?,?)`,
+        [row.id, n, fit(li.Description, 'line_description'), fit(li.AccountCode, 'account_code'),
+         num(li.LineAmount), num(li.TaxAmount)]
+      );
+    }
+  });
+}
+
+// The accounts of one organisation's chart, keyed by code.
+async function replaceAccounts(accountId, tenantId, list) {
+  await db.transaction(async (conn) => {
+    for (const a of list) {
+      if (!a.Code) continue;
+      await conn.execute(
+        `INSERT INTO xero_accounts (account_id, xero_tenant_id, code, name) VALUES (?,?,?,?)
+         ON DUPLICATE KEY UPDATE name = VALUES(name)`,
+        [accountId, tenantId, String(a.Code).slice(0, 32), a.Name ? String(a.Name).slice(0, 255) : null]
+      );
+    }
+  });
+}
+
+async function hasAccounts(accountId, tenantId) {
+  const r = await db.getOne(
+    'SELECT COUNT(*) AS n FROM xero_accounts WHERE account_id = ? AND xero_tenant_id = ?',
+    [accountId, tenantId]);
+  return Number(r?.n || 0) > 0;
+}
+
+// The lines of a page of bills, with the account name where the chart is
+// known. One query for the page, not one per bill.
+async function linesFor(accountId, billIds) {
+  if (!billIds.length) return new Map();
+  const rows = await db.query(
+    `SELECT l.bill_id, l.line_no, l.description, l.account_code, l.line_amount,
+            a.name AS account_name
+       FROM bill_lines l
+       JOIN bills b ON b.id = l.bill_id
+       LEFT JOIN xero_accounts a
+         ON a.account_id = b.account_id AND a.xero_tenant_id = b.xero_tenant_id
+        AND a.code = l.account_code
+      WHERE b.account_id = ? AND l.bill_id IN (${billIds.map(() => '?').join(',')})
+      ORDER BY l.bill_id, l.line_no`,
+    [accountId, ...billIds]);
+  const by = new Map();
+  for (const r of rows) {
+    if (!by.has(r.bill_id)) by.set(r.bill_id, []);
+    by.get(r.bill_id).push(r);
+  }
+  return by;
 }
 
 // Apply a status change we've already made in Xero, so the list reflects it
@@ -394,6 +467,6 @@ async function applyStatus(accountId, id, xeroStatus) {
 
 module.exports = {
   list, listMeta, tabCounts, stats, contacts, contactsForTenant, SORTS, IN_USE, IN_DEFAULT_VIEW,
-  getById, getManyByIds, upsertFromXero, applyStatus, fit, WIDTHS,
+  getById, getManyByIds, upsertFromXero, replaceAccounts, hasAccounts, linesFor, applyStatus, fit, WIDTHS,
   UI_STATUS_SQL
 };

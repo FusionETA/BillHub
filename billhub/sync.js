@@ -117,6 +117,16 @@ async function syncTenant(accountId, tenantId, tenantName, { full = false, inter
         console.error(`[sync] could not read the organisation details for ${tenantName || tenantId}: ${e.message}`);
       }
     }
+    // The chart of accounts, so a line's code can be shown with its name.
+    // One call, only when it is not held yet or on a full re-read.
+    if (full || !(await bills.hasAccounts(accountId, tenantId))) {
+      try {
+        const chart = await xero.api(accountId, tenantId, '/Accounts');
+        await bills.replaceAccounts(accountId, tenantId, chart?.Accounts || []);
+      } catch (e) {
+        console.error(`[sync] ${tenantName || tenantId}: chart of accounts not read — ${e.message}`);
+      }
+    }
     const state = await syncState.get(accountId, tenantId);
     // Re-read from a minute before the cursor: Xero's UpdatedDateUTC has
     // sub-second precision and If-Modified-Since is exclusive, so an exact
@@ -137,9 +147,10 @@ async function syncTenant(accountId, tenantId, tenantName, { full = false, inter
         page: String(page),
         pageSize: String(PAGE_SIZE),
         order: 'UpdatedDateUTC ASC',
-        // Line items aren't shown in the list, and summaryOnly makes the call
-        // far cheaper against Xero's rate limit.
-        summaryOnly: 'true'
+        // Line items ARE read now: the Account column needs the account each
+        // line was coded to. A paged Invoices call returns them in the same
+        // response, so this costs no extra calls against Xero's limit — only a
+        // larger payload per page. (summaryOnly=true was what dropped them.)
       });
       const payload = await xero.api(accountId, tenantId, `/Invoices?${qs}`, {
         headers: since ? { 'If-Modified-Since': toXeroDateHeader(since) } : {}

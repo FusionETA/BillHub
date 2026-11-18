@@ -537,6 +537,7 @@
       { key: 'contact',   label: 'From',      width: 196, sort: 'contact' },
       { key: 'status',    label: 'Status',    width: 148, sort: 'status' },
       { key: 'reference', label: 'Reference', width: 196, sort: 'reference' },
+      { key: 'account',   label: 'Account',   width: 190 },
       { key: 'date',      label: 'Date',      width: 100, sort: 'date' },
       { key: 'dueDate',   label: 'Due date',  width: 104, sort: 'dueDate' },
       // What is owed sits next to when it was due, because "how much is left
@@ -562,6 +563,7 @@
       contact:   { fontWeight: 700, color: 'var(--text-heading)', ...Ellip },
       status:    { minWidth: 0, ...Ellip },
       reference: { minWidth: 0, ...Ellip },
+      account:   { minWidth: 0, ...Ellip },
       date:      { color: 'var(--text-body)', ...Ellip },
       dueDate:   { minWidth: 0, ...Ellip },
       bankName:  { minWidth: 0, ...Ellip },
@@ -580,6 +582,10 @@
       contact:   { head: ['From'],        get: (r, f) => [f.esc(r.contact)] },
       status:    { head: ['Status'],      get: (r, f) => [f.esc(r.statusLabel)] },
       reference: { head: ['Reference'],   get: (r, f) => [f.esc(r.reference)] },
+      // Every account on the bill, so a multi-account bill is not exported as
+      // the word "Multiple".
+      account:   { head: ['Account'],     get: (r, f) => [f.esc(r.accountKind === 'none' ? 'NOT READ YET'
+                     : [...new Set(r.accountLines.map(l => l.account))].join('; '))] },
       date:      { head: ['Bill date'],   get: (r, f) => [f.esc(r.dateFmt)] },
       dueDate:   { head: ['Due date'],    get: (r, f) => [f.esc(r.dueFmt)] },
       // Exported as what it is, including the word that says it is not usable:
@@ -592,6 +598,47 @@
       paid:      { head: ['Paid'],        get: (r, f) => [f.esc(r.paidFmt)] },
       out:       { head: ['Due', 'Currency'], get: (r, f) => [f.esc(r.outFmt), f.esc(r.currency || '')] }
     };
+
+    // The account(s) a bill was coded to. One account is shown outright. Several
+    // show "Multiple (n)", and a click opens the line-by-line breakdown. The
+    // panel is position:fixed because the cell clips its overflow, which would
+    // otherwise cut the panel to the width of the column.
+    function AccountCell({ r }) {
+      const [open, setOpen] = useState(false);
+      const [pos, setPos] = useState({ top: 0, left: 0 });
+      const ref = useClickOutside(open, () => setOpen(false));
+      if (r.accountKind === 'none') {
+        return <span style={{ color: 'var(--text-subtle)' }}
+          title="The lines of this bill have not been read from Xero yet. Run a full sync to fill this in.">—</span>;
+      }
+      if (r.accountKind === 'single') {
+        return <span style={{ color: 'var(--text-body)' }} title={r.accountText}>{r.accountText}</span>;
+      }
+      const toggle = (e) => {
+        const b = e.currentTarget.getBoundingClientRect();
+        setPos({ top: Math.min(b.bottom + 4, window.innerHeight - 260), left: Math.max(8, Math.min(b.left, window.innerWidth - 480)) });
+        setOpen(o => !o);
+      };
+      return <span ref={ref} style={{ position: 'relative' }}>
+        <button onClick={toggle} aria-expanded={open}
+          style={{ border: 0, background: 'none', padding: 0, font: 'inherit', fontWeight: 700, color: 'var(--color-secondary)', cursor: 'pointer' }}>
+          {r.accountText} {open ? '▾' : '▸'}
+        </button>
+        {open && <div style={{ position: 'fixed', top: pos.top, left: pos.left, zIndex: 50, width: 460, maxHeight: 250, overflow: 'auto',
+            background: 'var(--surface-card)', border: '1px solid var(--border-default)', borderRadius: 10, boxShadow: '0 8px 24px rgba(0,0,0,.18)', padding: 10, fontWeight: 400 }}>
+          <div style={{ display: 'grid', gridTemplateColumns: '1fr 1.2fr auto', gap: '4px 12px', fontSize: 12 }}>
+            <div style={{ fontWeight: 700, color: 'var(--text-muted)' }}>Line</div>
+            <div style={{ fontWeight: 700, color: 'var(--text-muted)' }}>Account</div>
+            <div style={{ fontWeight: 700, color: 'var(--text-muted)', textAlign: 'right' }}>Amount{r.accountCurrency ? ' (' + r.accountCurrency + ')' : ''}</div>
+            {r.accountLines.map((l, i) => <React.Fragment key={i}>
+              <div style={{ color: 'var(--text-body)', overflowWrap: 'anywhere' }}>{l.description || '—'}</div>
+              <div style={{ color: l.code ? 'var(--text-heading)' : 'var(--color-danger)' }}>{l.account}</div>
+              <div style={{ textAlign: 'right', fontVariantNumeric: 'tabular-nums', color: 'var(--text-body)' }}>{l.amount}</div>
+            </React.Fragment>)}
+          </div>
+        </div>}
+      </span>;
+    }
 
     // Which columns to show, the way Xero offers it. Only the data columns are
     // listed: the tick box and the action button are controls, and a table you
@@ -1277,6 +1324,7 @@
           case 'contact': return r.contact;
           case 'status': return <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 11, fontWeight: 700, padding: '4px 9px', borderRadius: 999, background: r.statusBg, color: r.statusFg }}>{r.statusLabel}</span>;
           case 'reference': return <React.Fragment><span style={{ color: 'var(--text-body)' }}>{r.reference}</span><span style={{ color: 'var(--text-subtle)' }}>{r.refNote}</span></React.Fragment>;
+          case 'account': return <AccountCell r={r} />;
           case 'date': return r.dateFmt;
           case 'dueDate': return <span style={{ color: r.dueColor, fontWeight: r.dueWeight }}>{r.dueFmt}</span>;
           // The bank a payment would actually be addressed to, resolved the

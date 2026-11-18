@@ -206,6 +206,35 @@ CREATE TABLE IF NOT EXISTS bill_sync_state (
   CONSTRAINT fk_sync_account FOREIGN KEY (account_id) REFERENCES accounts(id)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- The lines of a bill: which Xero account each one was posted to. Held so the
+-- Bills tab can show "which account was this coded to" for every organisation
+-- in one place, instead of somebody opening Xero one organisation at a time.
+-- Replaced wholesale whenever the bill is re-read, since a line has no id of
+-- its own that survives an edit in Xero.
+CREATE TABLE IF NOT EXISTS bill_lines (
+  id              BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  bill_id         BIGINT UNSIGNED NOT NULL,
+  line_no         INT NOT NULL,
+  description     VARCHAR(500),
+  account_code    VARCHAR(32),
+  line_amount     DECIMAL(16,2) DEFAULT 0,
+  tax_amount      DECIMAL(16,2) DEFAULT 0,
+  UNIQUE KEY uq_bill_line (bill_id, line_no),
+  INDEX idx_line_account (account_code),
+  CONSTRAINT fk_line_bill FOREIGN KEY (bill_id) REFERENCES bills(id) ON DELETE CASCADE
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- Chart of accounts per organisation, for turning a line's AccountCode into
+-- the name people recognise. A bill line carries only the code.
+CREATE TABLE IF NOT EXISTS xero_accounts (
+  id             BIGINT UNSIGNED AUTO_INCREMENT PRIMARY KEY,
+  account_id     BIGINT UNSIGNED NOT NULL,
+  xero_tenant_id VARCHAR(64) NOT NULL,
+  code           VARCHAR(32) NOT NULL,
+  name           VARCHAR(255),
+  UNIQUE KEY uq_xero_account (account_id, xero_tenant_id, code)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 -- ── Bank files module ───────────────────────────────────────────────────────
 
 -- A payment file layout, held as data rather than code because the exact columns
