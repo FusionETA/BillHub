@@ -140,12 +140,29 @@ const SORTS = {
   dueDate: 'b.due_date',
   paid: 'b.amount_paid',
   outstanding: 'b.amount_due',
-  files: 'b.attachment_count'
+  files: 'b.attachment_count',
+  // The Account column shows one account for a single-line bill and "N accounts"
+  // for several, so it sorts by the first line's account (name, else code).
+  account: `(SELECT COALESCE(a.name, l.account_code)
+               FROM bill_lines l
+               LEFT JOIN xero_accounts a
+                 ON a.account_id = b.account_id AND a.xero_tenant_id = b.xero_tenant_id
+                AND a.code = l.account_code
+              WHERE l.bill_id = b.id ORDER BY l.line_no LIMIT 1)`,
+  // The supplier's details come from the payees join in list().
+  bankName: 'p.bank_name',
+  bankAcct: 'p.account_number',
+  email: 'p.email'
 };
+
+// Columns where blank is common: blanks go last in both directions, so
+// sorting never opens on a screenful of empty cells.
+const BLANK_LAST = new Set(['account', 'bankName', 'bankAcct', 'email']);
 
 function orderBy(sort, dir) {
   const col = SORTS[sort] || SORTS.date;
   const way = String(dir).toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+  if (BLANK_LAST.has(sort)) return `(${col} IS NULL OR ${col} = '') ASC, ${col} ${way}, b.id DESC`;
   // b.id last, always: two bills with the same date must come back in the same
   // order every time, or paging quietly repeats and skips rows.
   return `${col} ${way}, b.id DESC`;
