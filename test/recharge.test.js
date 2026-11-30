@@ -30,6 +30,13 @@ let attachments = {};     // xeroInvoiceId -> [{ FileName, MimeType, ContentLeng
 let attachmentsFail = null;// an Error thrown by the Attachments endpoints
 let pdfFail = null;        // an Error thrown when the sales invoice PDF is fetched
 const uploaded = [];      // { tenantId, invoiceId, name, contentType, bytes }
+// Everything the stub has created, so a Reference lookup can find it again —
+// which is how postRun tells "not posted yet" from "posted, id lost".
+const madeInvoices = [];  // { tenantId, Type, Reference, InvoiceID, InvoiceNumber, Status }
+let referenceLookupFails = null; // an Error thrown by the Reference lookup
+// Every write to /Invoices across the whole file. `calls` is cleared between
+// sections; this is not, because the claim at the end is about all of them.
+const invoiceWrites = [];
 
 // Contacts Xero holds for an organisation, which is not the same set as the
 // contacts that have billed it — a register row usually names one created
@@ -42,6 +49,7 @@ const contactDefaults = {};
 
 xero.api = async (accountId, tenantId, path, opts = {}) => {
   calls.push({ tenantId, path, method: opts.method || 'GET', body: opts.body, draftDocument: opts.draftDocument });
+  if (path === '/Invoices' && (opts.method || 'GET') !== 'GET') invoiceWrites.push(opts.method);
   opts = { ...opts, tenantIdForTest: tenantId };
 
   // A single contact by id: where the premises lives when somebody puts it
@@ -122,6 +130,17 @@ xero.api = async (accountId, tenantId, path, opts = {}) => {
     }
     return { Invoices: [{ InvoiceID: one[1], LineItems: lineItems[one[1]] || [] }] };
   }
+  // The adopt-before-create check: has this run already put this document up?
+  const byRef = path.match(/^\/Invoices\?where=(.+)$/);
+  if (byRef && (opts.method || 'GET') === 'GET') {
+    if (referenceLookupFails) throw referenceLookupFails;
+    const q = decodeURIComponent(byRef[1]);
+    const type = (q.match(/Type=="([^"]+)"/) || [])[1];
+    const ref = (q.match(/Reference=="([^"]+)"/) || [])[1];
+    return { Invoices: madeInvoices.filter(
+      (i) => i.tenantId === tenantId && i.Type === type && i.Reference === ref) };
+  }
+
   if (path === '/TrackingCategories') return { TrackingCategories: [] };
   if (path === '/Accounts') {
     if (accountsFail) throw accountsFail;
@@ -137,7 +156,7 @@ xero.api = async (accountId, tenantId, path, opts = {}) => {
       { Name: 'Unnumbered', Type: 'EXPENSE', Class: 'EXPENSE', Status: 'ACTIVE' }
     ] };
   }
-  if (path === '/Invoices' && opts.method === 'POST') {
+  if (path === '/Invoices' && opts.method === 'PUT') {
     const inv = opts.body.Invoices[0];
     if (failOn && failOn.tenantId === tenantId && failOn.type === inv.Type) {
       const e = new Error('Account code ' + inv.LineItems[0].AccountCode + ' does not exist in this organisation.');
@@ -145,17 +164,17 @@ xero.api = async (accountId, tenantId, path, opts = {}) => {
       throw e;
     }
     invoiceSeq += 1;
-    return {
-      Invoices: [{
-        InvoiceID: String(invoiceSeq).padStart(8, '0') + '-0000-0000-0000-000000000000',
-        // Xero numbers an ACCREC itself and echoes back the InvoiceNumber
-        // supplied on an ACCPAY, which is what carries the payer's sales
-        // invoice number onto the receiving entity's bill.
-        InvoiceNumber: inv.InvoiceNumber
-          || (inv.Type === 'ACCREC' ? 'AR-IC-' : 'BILL-IC-') + (1000 + invoiceSeq),
-        Type: inv.Type, Status: inv.Status
-      }]
+    const made = {
+      InvoiceID: String(invoiceSeq).padStart(8, '0') + '-0000-0000-0000-000000000000',
+      // Xero numbers an ACCREC itself and echoes back the InvoiceNumber
+      // supplied on an ACCPAY, which is what carries the payer's sales
+      // invoice number onto the receiving entity's bill.
+      InvoiceNumber: inv.InvoiceNumber
+        || (inv.Type === 'ACCREC' ? 'AR-IC-' : 'BILL-IC-') + (1000 + invoiceSeq),
+      Type: inv.Type, Status: inv.Status
     };
+    madeInvoices.push({ ...made, tenantId, Reference: inv.Reference });
+    return { Invoices: [made] };
   }
   return {};
 };
@@ -955,7 +974,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
   check('the line posts', posted.body.posted === 1 && posted.body.failed === 0, posted.body);
   check('the run becomes posted', posted.body.status === 'posted', posted.body.status);
 
-  const invoices = calls.filter((c) => c.path === '/Invoices' && c.method === 'POST');
+  const invoices = calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT');
   check('two documents are created', invoices.length === 2, invoices.length);
 
   const ar = invoices.filter((c) => c.body.Invoices[0].Type === 'ACCREC');
@@ -1030,7 +1049,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
   calls.length = 0;
   const again = await req('POST', `/api/recharge/runs/${runId}/post`, { cookie });
   check('re-posting creates nothing new',
-    calls.filter((c) => c.path === '/Invoices' && c.method === 'POST').length === 0 && again.body.posted === 1,
+    calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT').length === 0 && again.body.posted === 1,
     calls.map((c) => c.path));
 
   const cancelPosted = await req('POST', `/api/recharge/runs/${runId}/cancel`, { cookie });
@@ -1045,7 +1064,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
   const ovRun = await req('POST', '/api/recharge/runs', { cookie, body: { billId: overridden } });
   calls.length = 0;
   await req('POST', `/api/recharge/runs/${ovRun.body.id}/post`, { cookie });
-  const ovInv = calls.filter((c) => c.path === '/Invoices' && c.method === 'POST');
+  const ovInv = calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT');
   check('a configured account code overrides the bill\'s own',
     ovInv.find((c) => c.body.Invoices[0].Type === 'ACCREC').body.Invoices[0].LineItems[0].AccountCode === '260'
     && ovInv.find((c) => c.body.Invoices[0].Type === 'ACCPAY').body.Invoices[0].LineItems[0].AccountCode === '429',
@@ -1067,7 +1086,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
     oneClick.status === 201 && oneClick.body.posted && oneClick.body.posted.posted === 1,
     oneClick.body);
   check('and both documents really were created',
-    calls.filter((c) => c.path === '/Invoices' && c.method === 'POST').length === 2,
+    calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT').length === 2,
     calls.filter((c) => c.path === '/Invoices').length);
 
   // A run worked out under testing mode can never be posted, so asking to
@@ -1105,11 +1124,61 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
   failOn = null;
   calls.length = 0;
   const retry = await req('POST', `/api/recharge/runs/${run2.body.id}/post`, { cookie });
-  const retryInvoices = calls.filter((c) => c.path === '/Invoices' && c.method === 'POST');
+  const retryInvoices = calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT');
   check('a retry creates only the missing document',
     retryInvoices.length === 1 && retryInvoices[0].body.Invoices[0].Type === 'ACCPAY',
     retryInvoices.map((c) => c.body.Invoices[0].Type));
   check('and the run is then posted', retry.body.status === 'posted', retry.body.status);
+
+  console.log('\nA document Bills Hub made but never recorded');
+  // The id is what stops a line being posted twice, and it is written AFTER
+  // Xero has already made the document. Lose that write — a crash, a dropped
+  // connection — and Bills Hub believes a document it created is still
+  // missing. Creating with PUT means the second attempt cannot quietly
+  // become an edit of the first, so without a check it would make a SECOND
+  // one: a duplicate payable in a subsidiary, which nothing on screen calls
+  // a duplicate and which can be paid twice.
+  const lostLine = await db.getOne(
+    'SELECT id, ap_invoice_id, ap_invoice_number FROM recharge_run_lines WHERE run_id = ?',
+    [run2.body.id]);
+  const forgetAp = () => db.execute(
+    'UPDATE recharge_run_lines SET ap_invoice_id = NULL, ap_invoice_number = NULL WHERE id = ?',
+    [lostLine.id]);
+
+  await forgetAp();
+  calls.length = 0;
+  const adopted = await req('POST', `/api/recharge/runs/${run2.body.id}/post`, { cookie });
+  check('a document already in Xero is not created a second time',
+    calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT').length === 0,
+    calls.filter((c) => c.method === 'PUT').map((c) => c.path));
+  const readopted = await db.getOne(
+    'SELECT ap_invoice_id, ap_invoice_number FROM recharge_run_lines WHERE id = ?', [lostLine.id]);
+  check('it is found by its reference and recorded instead',
+    readopted.ap_invoice_id === lostLine.ap_invoice_id,
+    { was: lostLine.ap_invoice_id, now: readopted.ap_invoice_id });
+  check('so the run reads as posted again', adopted.body.status === 'posted', adopted.body.status);
+
+  // The lookup is the only thing that can tell "not posted yet" from
+  // "posted, id lost". When it cannot be made neither answer is in hand, and
+  // the safe move is to stop: a retry costs a click, a duplicate payable
+  // costs an afternoon and possibly a second payment.
+  await forgetAp();
+  referenceLookupFails = Object.assign(new Error('Xero request failed (503)'), { statusCode: 503 });
+  calls.length = 0;
+  const blocked = await req('POST', `/api/recharge/runs/${run2.body.id}/post`, { cookie });
+  referenceLookupFails = null;
+  check('a lookup that cannot be made stops the line rather than guessing',
+    blocked.body.failed === 1 && blocked.body.posted === 0, blocked.body);
+  check('and nothing is created while it cannot tell',
+    calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT').length === 0,
+    calls.filter((c) => c.method === 'PUT').map((c) => c.path));
+  const heldBack = await db.getOne(
+    'SELECT line_error FROM recharge_run_lines WHERE id = ?', [lostLine.id]);
+  check('and it says both what it could not do and what it did not do',
+    /already in Xero/.test(heldBack.line_error) && /Nothing was created/.test(heldBack.line_error),
+    heldBack.line_error);
+
+  await req('POST', `/api/recharge/runs/${run2.body.id}/post`, { cookie });
 
   console.log('\nThe runs table');
   const view = await req('GET', '/api/recharge', { cookie });
@@ -1514,7 +1583,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
   delete namedContacts[kj.tenantId];
   const legacyMade = calls.filter((c) => c.path === '/Contacts' && c.method === 'POST')
     .map((c) => c.body.Contacts[0].Name);
-  const legacyAp = calls.find((c) => c.path === '/Invoices' && c.method === 'POST'
+  const legacyAp = calls.find((c) => c.path === '/Invoices' && c.method === 'PUT'
     && c.body.Invoices[0].Type === 'ACCPAY');
   check('an existing contact under the old short name is reused',
     legacyAp.body.Invoices[0].Contact.ContactID === 'legacy-contact-abm',
@@ -1546,7 +1615,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
     cookie, body: { billId: approvedBill, post: true }
   });
   check('the recharge posts', approvedRun.body.posted && approvedRun.body.posted.failed === 0, approvedRun.body.posted);
-  const madeInv = calls.filter((c) => c.path === '/Invoices' && c.method === 'POST');
+  const madeInv = calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT');
   const arDoc = madeInv.find((c) => c.body.Invoices[0].Type === 'ACCREC');
   const apDoc = madeInv.find((c) => c.body.Invoices[0].Type === 'ACCPAY');
   check('the sales invoice is raised in the state chosen',
@@ -1573,7 +1642,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
   const rehearsalRun = await req('POST', '/api/recharge/runs', { cookie, body: { billId: rehearsal } });
   calls.length = 0;
   await req('POST', `/api/recharge/runs/${rehearsalRun.body.id}/post`, { cookie });
-  const testDocs = calls.filter((c) => c.path === '/Invoices' && c.method === 'POST');
+  const testDocs = calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT');
   check('testing mode creates drafts whatever the setting says',
     testDocs.length === 2 && testDocs.every((c) => c.body.Invoices[0].Status === 'DRAFT'),
     testDocs.map((c) => c.body.Invoices[0].Type + ':' + c.body.Invoices[0].Status));
@@ -1610,7 +1679,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
   });
   check('the recharge posts', fallbackRun.body.posted && fallbackRun.body.posted.failed === 0,
     fallbackRun.body.posted);
-  const fbDocs = calls.filter((c) => c.path === '/Invoices' && c.method === 'POST');
+  const fbDocs = calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT');
   check('a contact carrying no terms falls back to the account setting',
     fbDocs.length === 2 && fbDocs.every((c) => c.body.Invoices[0].DueDate === plus(c.body.Invoices[0].Date, 20)),
     fbDocs.map((c) => c.body.Invoices[0].Type + ' ' + c.body.Invoices[0].Date + ' due ' + c.body.Invoices[0].DueDate));
@@ -1637,7 +1706,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
   });
   delete namedContacts[abm.tenantId]; delete namedContacts[kj.tenantId];
   check('the recharge posts', ownRun.body.posted && ownRun.body.posted.failed === 0, ownRun.body.posted);
-  const otDocs = calls.filter((c) => c.path === '/Invoices' && c.method === 'POST');
+  const otDocs = calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT');
   const otAr = otDocs.find((c) => c.body.Invoices[0].Type === 'ACCREC');
   const otAp = otDocs.find((c) => c.body.Invoices[0].Type === 'ACCPAY');
   check('nought days on the contact puts the due date on the invoice date',
@@ -1682,7 +1751,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
   });
   delete namedContacts[kj.tenantId];
   const spelledMade = calls.filter((c) => c.path === '/Contacts' && c.method === 'POST');
-  const spelledAp = calls.find((c) => c.path === '/Invoices' && c.method === 'POST'
+  const spelledAp = calls.find((c) => c.path === '/Invoices' && c.method === 'PUT'
     && c.body.Invoices[0].Type === 'ACCPAY');
   check('a contact the ledger spells differently is matched, not duplicated',
     spelledAp.body.Invoices[0].Contact.ContactID === 'contact-existing-abm',
@@ -1727,7 +1796,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
     cookie, body: { billId: classified, post: true }
   });
   delete namedContacts[abm.tenantId]; delete namedContacts[kj.tenantId];
-  const clsInv = calls.filter((c) => c.path === '/Invoices' && c.method === 'POST');
+  const clsInv = calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT');
   const clsAr = clsInv.find((c) => c.body.Invoices[0].Type === 'ACCREC');
   const clsAp = clsInv.find((c) => c.body.Invoices[0].Type === 'ACCPAY');
   check('the recharge posts', classifiedRun.body.posted && classifiedRun.body.posted.failed === 0,
@@ -1751,7 +1820,7 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
   require('../billhub/recharge')._defaultsCache.clear();
   calls.length = 0;
   await req('POST', '/api/recharge/runs', { cookie, body: { billId: untracked, post: true } });
-  const untrackedAr = calls.find((c) => c.path === '/Invoices' && c.method === 'POST'
+  const untrackedAr = calls.find((c) => c.path === '/Invoices' && c.method === 'PUT'
     && c.body.Invoices[0].Type === 'ACCREC');
   check('a contact with no defaults sends no tracking at all',
     !('Tracking' in untrackedAr.body.Invoices[0].LineItems[0]),
@@ -1906,10 +1975,10 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
   const tmPost = await req('POST', `/api/recharge/runs/${tmRun.body.id}/post`, { cookie });
   check('posting it in testing mode succeeds', tmPost.status === 200 && tmPost.body.posted === 1, tmPost.body);
   check('both documents reached Xero',
-    calls.filter((c) => c.path === '/Invoices' && c.method === 'POST').length === 2,
+    calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT').length === 2,
     calls.map((c) => c.method + ' ' + c.path));
   check('and both are DRAFT, which is what makes this safe',
-    calls.filter((c) => c.path === '/Invoices' && c.method === 'POST')
+    calls.filter((c) => c.path === '/Invoices' && c.method === 'PUT')
       .every((c) => c.body.Invoices[0].Status === 'DRAFT'),
     calls.filter((c) => c.path === '/Invoices').map((c) => c.body && c.body.Invoices[0].Status));
   check('no payment was attempted',
@@ -2007,6 +2076,17 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
     { f: final.body.conditionFields.length, o: final.body.conditionOperators.length });
   check('the active-rules card says how many of the rules written are on',
     /^of \d+ rules? written$/.test(final.body.rechargeStats[3].sub), final.body.rechargeStats[3].sub);
+
+  // The fault this file exists to keep out. POST on /Invoices is create-OR-
+  // UPDATE and matches on invoice number alone; every Xero organisation
+  // numbers from INV-0001, so a recharge carrying the payer's number matched
+  // an unrelated paid bill in the receiving company and tried to rewrite its
+  // contact, date and amount. It was refused only because that bill was
+  // paid — against a DRAFT, Xero would have overwritten a real bill with no
+  // error at all. One POST anywhere here is enough to bring that back.
+  check('every recharge document is created with PUT, which cannot update one',
+    invoiceWrites.length > 0 && invoiceWrites.every((m) => m === 'PUT'),
+    [...new Set(invoiceWrites)]);
 
   console.log('\n' + pass + ' passed, ' + fail + ' failed');
   server.close();

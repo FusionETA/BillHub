@@ -1014,6 +1014,38 @@ function withEntityNames(message, known) {
   });
 }
 
+// Has this run already put this document into Xero?
+//
+// Creating with PUT is what stops a recharge overwriting a document it did
+// not make (see postRun). The cost of that choice is the opposite failure:
+// PUT cannot update, so a second attempt on a line whose id never got saved
+// would make a SECOND invoice rather than refusing. A duplicate payable in a
+// subsidiary is worse than a loud error, because nothing on screen says it
+// is one and it can be paid twice.
+//
+// The line's reference is unique to this recharge and goes on both sides, so
+// it is what identifies a document this run already created. Deleted and
+// voided ones do not count: they are a decision somebody made to undo it.
+//
+// A lookup that cannot be made FAILS the line rather than carrying on. The
+// case this exists for is exactly the case where nothing else can tell the
+// difference between "not posted yet" and "posted, id lost", and guessing
+// wrong creates money.
+async function existingByReference(accountId, tenantId, type, reference) {
+  if (!reference) return null;
+  const clean = String(reference).replace(/"/g, '');
+  const where = encodeURIComponent(`Type=="${type}" AND Reference=="${clean}"`);
+  let res;
+  try {
+    res = await xero.api(accountId, tenantId, `/Invoices?where=${where}`);
+  } catch (e) {
+    throw new Error(`Could not check whether ${reference} is already in Xero (${e.message}), `
+      + 'so it was not posted again. Nothing was created. Try again in a moment.');
+  }
+  const live = (res?.Invoices || []).filter((i) => i.Status !== 'DELETED' && i.Status !== 'VOIDED');
+  return live[0] || null;
+}
+
 async function postRun(accountId, runId) {
   const run = await model.getRun(accountId, runId);
   if (!run) throw err('Recharge not found.', 404);
@@ -1143,6 +1175,18 @@ async function postRun(accountId, runId) {
       let apId = line.ap_invoice_id;
       let apNumber = line.ap_invoice_number;
 
+      if (!arId) {
+        const already = await existingByReference(
+          accountId, run.payer_tenant_id, 'ACCREC', line.reference);
+        if (already) {
+          arId = already.InvoiceID;
+          arNumber = already.InvoiceNumber || null;
+          await model.setLinePosted(line.id, { arInvoiceId: arId, arInvoiceNumber: arNumber });
+          console.log(`[recharge] run ${runId} line ${target.code}: `
+            + `sales invoice ${arNumber || arId} was already in Xero — recorded, not created again`);
+        }
+      }
+
       // 1. The sales invoice in the payer, billed to the subsidiary. DRAFT,
       //    like the bill below: a recharge is a proposal until somebody in
       //    the paying entity has looked at it, and an authorised invoice is
@@ -1158,7 +1202,22 @@ async function postRun(accountId, runId) {
         const arDefaults = (await contactDefaults(accountId, run.payer_tenant_id, contactId)).sales;
         const arTracking = arDefaults.tracking;
         const res = await xero.api(accountId, run.payer_tenant_id, '/Invoices', {
-          method: 'POST',
+          // PUT, never POST. POST on /Invoices is create-OR-UPDATE: Xero
+          // matches an existing document and edits it in place. It matches on
+          // invoice number alone, and every Xero organisation numbers from
+          // INV-0001, so a number that is unremarkable in the payer collides
+          // with an unrelated document in the receiving company. That is not
+          // theoretical — it refused two recharges into Ayu Borneo (Section
+          // 14) because it had matched two paid supplier bills there and
+          // tried to rewrite their contact, date and amount. The refusal was
+          // luck: Xero only blocks edits to a PAID invoice, so the same match
+          // against a DRAFT would have silently overwritten a real bill.
+          //
+          // PUT only ever creates. A repeated number is then just a repeated
+          // number, which is ordinary — two suppliers may each send you an
+          // invoice numbered 1234 — and the adopt-before-create check above
+          // is what stops this making a second document of its own.
+          method: 'PUT',
           // A DRAFT in a live organisation is what testing mode is for:
           // visible, reviewable, and deleted with one click if it is wrong.
           // The payment that would have preceded it is what stays blocked.
@@ -1194,6 +1253,18 @@ async function postRun(accountId, runId) {
         }));
       }
 
+      if (!apId) {
+        const already = await existingByReference(
+          accountId, line.target_tenant_id, 'ACCPAY', line.reference);
+        if (already) {
+          apId = already.InvoiceID;
+          apNumber = already.InvoiceNumber || null;
+          await model.setLinePosted(line.id, { apInvoiceId: apId, apInvoiceNumber: apNumber });
+          console.log(`[recharge] run ${runId} line ${target.code}: `
+            + `bill ${apNumber || apId} was already in Xero — recorded, not created again`);
+        }
+      }
+
       // 2. The mirror bill in the subsidiary, from the payer. DRAFT so the
       //    subsidiary approves it through the normal Bills flow rather than
       //    having a payable appear already authorised.
@@ -1209,6 +1280,13 @@ async function postRun(accountId, runId) {
       //    On a re-post of a half-finished run arNumber is read back from the
       //    line, so the second attempt carries it too. Left off entirely when
       //    Xero returned no number, rather than inventing one.
+      //
+      //    That number belongs to the payer's sequence, so it will sometimes
+      //    already exist in the receiving company against a different
+      //    supplier. That is fine, and it is what a bill's number is for: it
+      //    is the supplier's, not this ledger's. It is only dangerous to a
+      //    create that can turn into an update, which is why the call below
+      //    is a PUT.
       if (!apId) {
         const apDescription = arNumber ? `${description} · against invoice ${arNumber}` : description;
         const contactId = await findOrCreateContact(accountId, line.target_tenant_id,
@@ -1217,7 +1295,10 @@ async function postRun(accountId, runId) {
         const apDefaults = (await contactDefaults(accountId, line.target_tenant_id, contactId)).purchases;
         const apTracking = apDefaults.tracking;
         const res = await xero.api(accountId, line.target_tenant_id, '/Invoices', {
-          method: 'POST',
+          // PUT, never POST — see the sales invoice above. This is the side
+          // the collision actually struck, because it is the only one that
+          // carries an invoice number Bills Hub chose.
+          method: 'PUT',
           // A DRAFT in a live organisation is what testing mode is for:
           // visible, reviewable, and deleted with one click if it is wrong.
           // The payment that would have preceded it is what stays blocked.
