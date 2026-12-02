@@ -7,6 +7,7 @@ const { formatPhone } = require('../lib/wazzup');
 const rechargeModel = require('../models/recharge');
 const xeroLinks = require('../lib/xeroLinks');
 const banks = require('../lib/malaysianBanks');
+const { zonedParts } = require('../lib/localTime');
 
 // 1276.4 -> "1,276.40"
 function money(n) {
@@ -19,6 +20,20 @@ function shortDate(d) {
   const date = d instanceof Date ? d : new Date(d);
   if (Number.isNaN(date.getTime())) return '—';
   return `${date.getUTCDate()} ${MONTHS[date.getUTCMonth()]} ${date.getUTCFullYear()}`;
+}
+
+// Date -> "4 Sep 2026 14:05"
+//
+// Deliberately not shortDate() with a time stuck on the end. shortDate reads
+// its argument with getUTC* because the things it formats are DATE columns —
+// a bill dated the 4th is dated the 4th everywhere, and mysql2 hands those
+// over as a Date at UTC midnight, so UTC is how you read them back without
+// shifting them a day. A DATETIME is the opposite case: it is a real instant,
+// and reading it in UTC is what showed a 10pm run as happening at 2pm.
+function shortDateTime(d) {
+  const p = zonedParts(d);
+  if (!p) return '—';
+  return `${p.day} ${MONTHS[p.month - 1]} ${p.year} ${p.hour}:${p.minute}`;
 }
 
 function todayUtc() {
@@ -439,7 +454,7 @@ function digestRunRow(r) {
     draftTotal: money(r.draft_total),
     error: r.error || null,
     at: r.created_at,
-    atFmt: r.created_at ? shortDate(r.created_at) + ' ' + String(new Date(r.created_at).toISOString().slice(11, 16)) : '—',
+    atFmt: shortDateTime(r.created_at),
     message: r.message || null
   };
 }

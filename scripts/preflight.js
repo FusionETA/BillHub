@@ -22,6 +22,7 @@ require('../lib/env');
 const db = require('../db');
 const entities = require('../models/entities');
 const grantSource = require('../lib/grantSource');
+const localTime = require('../lib/localTime');
 const xero = require('../lib/xero');
 
 const { GRANTS, CONNECTIONS, WAZZOCR_DB: DB_NAME, BORROWED } = grantSource;
@@ -79,6 +80,39 @@ const STORE = BORROWED ? `WazzOCR's Xero tables (${DB_NAME})` : "Bills Hub's own
   for (const t of ['accounts', 'entities', 'bills', 'bill_sync_state']) {
     if (tables.includes(t)) ok(`table ${t}`);
     else bad(`table ${t} is missing`, 'run npm run db:migrate');
+  }
+
+  // Every time this app shows a person — the activity log above all — is a
+  // DATETIME read back through mysql2, which turns the stored string into an
+  // instant using *this host's* timezone. A row therefore only reads back as
+  // the moment it actually happened while the database's clock and this host's
+  // clock agree. Nothing enforces that. Change the droplet's TZ, or move to a
+  // database server in another zone, and every timestamp on screen shifts by
+  // the difference — silently, with no error anywhere and nothing on the page
+  // to suggest it. That is worth a check rather than a comment.
+  try {
+    const t = await db.getOne(
+      "SELECT NOW() AS roundTrip, DATE_FORMAT(UTC_TIMESTAMP(), '%Y-%m-%dT%H:%i:%sZ') AS dbUtc");
+    const hours = (ms) => (ms / 3600000).toFixed(1).replace('.0', '');
+
+    // Does a time written now read back as now? This is the invariant the
+    // activity log rests on, so it is asked directly rather than inferred
+    // from the two timezone settings.
+    const skew = Math.abs(new Date(t.roundTrip).getTime() - Date.now());
+    if (skew < 120000) ok(`a stored time reads back as the moment it happened (${localTime.TIMEZONE} on screen, ${localTime.zoneLabel()})`);
+    else bad(`a time stored now reads back ${hours(skew)}h away from now`,
+             'the database and this host disagree about the timezone — every time on screen is wrong by that much');
+
+    // And is the database's own clock right? The check above passes happily
+    // when both ends are wrong together, which is how a host drifts for weeks
+    // without anybody noticing.
+    const clock = Math.abs(new Date(t.dbUtc).getTime() - Date.now());
+    if (clock >= 120000) {
+      warn(`the database clock is ${hours(clock)}h from real UTC`,
+           'times will be recorded wrong even though they read back consistently');
+    }
+  } catch (err) {
+    warn(`could not check the database clock: ${err.message}`);
   }
 
   console.log(`\n${STORE}`);

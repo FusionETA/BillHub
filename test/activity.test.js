@@ -130,6 +130,78 @@ const settle = () => new Promise((r) => setTimeout(r, 250));
   check('the filters offer the kinds that are actually in the log',
     filters.body.kinds.some((k) => k.value === 'recharge'), filters.body.kinds);
 
+  // ── When it happened, in a zone the reader actually lives in ──
+  //
+  // The log used to print toISOString(), so every row showed UTC: eight hours
+  // behind the time a Malaysian reader remembers, and — for anything done
+  // between midnight and 8am — filed under the previous day. On an audit log
+  // the wrong date is the part that misleads, because "nobody touched it on
+  // the 2nd" was a conclusion you could reach from a page that was lying.
+  console.log('\nWhen it happened');
+  const localTime = require('../lib/localTime');
+
+  // Asia/Kuala_Lumpur is a fixed +08 and has observed no DST since 1982, so
+  // the expected answer can be worked out here with plain arithmetic rather
+  // than by calling the thing under test and agreeing with it.
+  const plus8 = (iso) =>
+    new Date(new Date(iso).getTime() + 8 * 3600000).toISOString().slice(0, 16).replace('T', ' ');
+
+  check('an instant is shown in Malaysian time, not UTC',
+    localTime.formatInstant('2026-12-02T00:45:00Z') === '2026-12-02 08:45',
+    localTime.formatInstant('2026-12-02T00:45:00Z'));
+
+  // The case the old code got wrong twice over: 01:00 on the 2nd in Malaysia
+  // is 17:00 on the 1st in UTC, so the row moved to the wrong day as well as
+  // the wrong hour.
+  check('a small-hours action keeps the date it actually happened on',
+    localTime.formatInstant('2026-12-01T17:00:00Z') === '2026-12-02 01:00',
+    localTime.formatInstant('2026-12-01T17:00:00Z'));
+
+  // Some ICU builds render midnight as "24:00" under hour12:false, which would
+  // put every overnight row a day late — the exact bug being fixed.
+  check('midnight reads as 00:00, never 24:00',
+    localTime.formatInstant('2026-12-01T16:00:00Z') === '2026-12-02 00:00',
+    localTime.formatInstant('2026-12-01T16:00:00Z'));
+
+  check('a missing or unparseable time is null, not a wrong time',
+    localTime.formatInstant(null) === null && localTime.formatInstant('not a date') === null,
+    [localTime.formatInstant(null), localTime.formatInstant('not a date')]);
+
+  check('the zone can be named, so a column of times can say what it means',
+    localTime.zoneLabel('2026-12-02T00:45:00Z') === 'GMT+8', localTime.zoneLabel());
+
+  // A DATE column is not an instant — a bill dated the 1st is dated the 1st
+  // everywhere — and mysql2 hands those over as a Date at UTC midnight. The
+  // tempting "fix" is to run them through the same offset, which is how a bill
+  // dated the 1st starts displaying as the 30th. viewModel keeps them apart.
+  const viewModel = require('../billhub/viewModel');
+  check('a date-only value is NOT shifted into another day',
+    viewModel.shortDate(new Date('2026-12-01T00:00:00Z')) === '1 Dec 2026',
+    viewModel.shortDate(new Date('2026-12-01T00:00:00Z')));
+
+  const timed = await req('GET', '/api/activity?days=1');
+  check('the page says which zone its times are in',
+    typeof timed.body.zone === 'string' && timed.body.zone.length > 0, timed.body.zone);
+
+  // `at` stays an ISO instant with a Z on it, because something that computes
+  // with a time needs one that is unambiguous. `atLabel` is the one a person
+  // reads. The two must describe the same moment.
+  const row0 = timed.body.events[0];
+  check('every row carries both the instant and a readable label',
+    timed.body.events.every((e) => /Z$/.test(e.at) && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(e.atLabel)),
+    row0 && { at: row0.at, atLabel: row0.atLabel });
+
+  check('and the label is that instant in Malaysian time, not a copy of the UTC one',
+    timed.body.events.every((e) => e.atLabel === plus8(e.at)),
+    timed.body.events.slice(0, 3).map((e) => ({ at: e.at, atLabel: e.atLabel, expected: plus8(e.at) })));
+
+  // The guard that would have caught this in the first place: if somebody puts
+  // toISOString() back, the label equals the UTC string and this fails.
+  check('a row is never labelled with its raw UTC time',
+    timed.body.events.length > 0
+      && timed.body.events.every((e) => e.atLabel !== e.at.slice(0, 16).replace('T', ' ')),
+    row0 && { at: row0.at, atLabel: row0.atLabel });
+
   // The page belongs to whoever runs the deployment, not to one company's
   // administrator, so it is not narrowed to the reader's own account —
   // which used to leave an admin belonging to no account staring at an

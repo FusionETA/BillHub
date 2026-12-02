@@ -11,6 +11,7 @@ const router = express.Router();
 
 const activity = require('../models/activity');
 const { attachUser, requireAuth, requireSuperAdmin } = require('../auth/middleware');
+const { formatInstant, zoneLabel } = require('../lib/localTime');
 
 router.use(attachUser, requireAuth, requireSuperAdmin);
 
@@ -38,8 +39,12 @@ function row(r) {
     failed: Boolean(r.status_code && r.status_code >= 400),
     detail: r.detail || null,
     ip: r.ip || null,
+    // The instant, for anything that needs to compute with it, and the
+    // reader's version of the same moment. `at` stays UTC because an ISO
+    // string with a Z on it is unambiguous; `atLabel` is the one a person
+    // reads, so it is in the deployment's own timezone — see lib/localTime.
     at: at.toISOString(),
-    atLabel: at.toISOString().slice(0, 16).replace('T', ' ')
+    atLabel: formatInstant(at)
   };
 }
 
@@ -67,7 +72,10 @@ router.get('/', async (req, res) => {
     // One more than asked for, so "there is another page" is known rather
     // than guessed from a full page.
     const more = rows.length > limit;
-    res.json({ events: rows.slice(0, limit).map(row), more });
+    // Named on the response rather than assumed by the page, so a reader
+    // who crops the header out of a screenshot can still be told what the
+    // numbers mean when they ask.
+    res.json({ events: rows.slice(0, limit).map(row), more, zone: zoneLabel() });
   } catch (err) {
     console.error('[activity] list failed:', err.message);
     res.status(500).json({ error: 'Could not read the activity log.' });

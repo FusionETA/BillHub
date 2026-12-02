@@ -949,6 +949,25 @@ Three things it has to get right, each with a test:
   answers "who did this?" with silence in exactly the case somebody is
   asking.
 
+**Times are shown in Malaysian time**, and the column says so — `WHEN · GMT+8`.
+Set `APP_TIMEZONE` for a deployment elsewhere. The page used to print
+`toISOString()`, which showed UTC: eight hours early, and for anything done
+between midnight and 8am the wrong *date* as well, since 01:00 on the 2nd is
+17:00 on the 1st. On an audit log the wrong day is the part that misleads. A
+fixed zone rather than the reader's browser, so that two people comparing the
+page — or a screenshot of it — read the same numbers.
+
+That rests on an invariant worth knowing about: `mysql2` turns a stored
+`DATETIME` into an instant using **the Node process's** timezone, so a row only
+reads back as the moment it happened while the database's clock and the host's
+agree. Change either and every time on screen shifts silently. `npm run
+preflight` checks it by storing a time and reading it back, rather than
+comparing two timezone settings.
+
+Date-only columns are a different thing and are read with `getUTC*` on purpose
+— a bill dated the 1st is dated the 1st in every timezone, and putting those
+through an offset is how one starts displaying as the 30th.
+
 A failed request is marked as one rather than left as a number in a column,
 because that is the row anybody scanning the page is looking for. Rows are
 pruned past `ACTIVITY_RETENTION_DAYS` (400).
