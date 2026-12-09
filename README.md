@@ -477,6 +477,20 @@ rules are checked when the batch is built rather than discovered when Xero
 rejects it, along with: the bill is approved and still owing, and it isn't
 already sitting in another live batch.
 
+### Finding a file
+
+The person who downloads a file is usually not the person who marked the bills
+paid, and on a busy day there are a couple of dozen files across several banks.
+The search box takes any one thing they might have been told about it: the
+batch reference, the bank, the paying company or its code, a supplier inside
+the file, the file name, or the exact total.
+
+It searches in SQL, not in the browser. The list is capped at 100 batches and
+there are routinely several hundred, so filtering what was already fetched
+would search the most recent 100 only and report "no files match" for a file
+that exists. For the same reason the count beside the box says `8 of 143` when
+the cap bites — a truncated list is indistinguishable from a complete one.
+
 ### The lifecycle, and when Xero is written to
 
 ```
@@ -1233,7 +1247,7 @@ All endpoints are cookie-authenticated and scoped to the signed-in user's accoun
 | `POST` | `/api/bills/bulk` | The same actions over a selection |
 | `POST` | `/api/bills/sync` | Pull from Xero now (`{ "full": true }` to rebuild) |
 | `GET` | `/api/bills/sync/status` | Per-organisation sync state |
-| `GET` | `/api/payments` | The Bank files view model |
+| `GET` | `/api/payments` | The Bank files view model (`?q=` searches reference, bank, company, payee, file name, total) |
 | `POST` | `/api/payments/sync` | Pull bank accounts + payee details from Xero |
 | `POST` | `/api/payments/preview` | Dry-run a batch: totals, warnings, sample file |
 | `POST` | `/api/payments/batches` | Create a batch (`generateFile: false` to just record it) |

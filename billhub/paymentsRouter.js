@@ -68,8 +68,16 @@ router.get('/', async (req, res) => {
     // files anyone has to act on, and sitting in the same list as the real
     // ones is exactly how someone ends up uploading nothing to the bank.
     const includeTest = await testMode.isOn(accountId);
-    const [batchRows, stats, bankSummary, payeeSummary, lastSynced, syncFailures] = await Promise.all([
-      batches.list(accountId, { status: req.query.status || null, limit: 100, includeTest }),
+    // The search box. Scoped here rather than in the browser because the list
+    // is capped at 100 and there are several hundred batches: filtering what
+    // was already fetched would quietly search the most recent 100 only, and
+    // report "nothing found" for a file that exists.
+    const search = String(req.query.q || '').trim() || null;
+    const LIMIT = 100;
+    const listOpts = { status: req.query.status || null, includeTest, search };
+    const [batchRows, matched, stats, bankSummary, payeeSummary, lastSynced, syncFailures] = await Promise.all([
+      batches.list(accountId, { ...listOpts, limit: LIMIT }),
+      batches.countMatching(accountId, listOpts),
       batches.summary(accountId, { includeTest }),
       bankAccounts.summary(accountId),
       payees.summary(accountId),
@@ -85,6 +93,12 @@ router.get('/', async (req, res) => {
     res.json({
       bankStats: vm.bankStatCards(stats, bankSummary, currency),
       batchCards: cards,
+      search,
+      // What matched, and what the cap let through. Equal means the list is
+      // complete; different means narrow the search rather than scroll.
+      matched,
+      shown: cards.length,
+      limit: LIMIT,
       payeeWarning: payeeSummary.missing
         ? `${payeeSummary.missing} supplier${payeeSummary.missing === 1 ? ' has' : 's have'} no bank account number.`
         : null,

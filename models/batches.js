@@ -15,24 +15,77 @@ const LIVE_STATUSES = ['ready', 'downloaded', 'uploaded', 'posted'];
 // not one of the files waiting to be dealt with — it is a leftover sitting
 // among the real ones looking exactly like them. Hidden rather than deleted:
 // turn testing back on and they are all still there.
-function list(accountId, { status = null, tenantId = null, limit = 100, includeTest = true } = {}) {
+// The search box on the Bank files screen. One field, because the person
+// hunting for a file is rarely the person who made it — they have been told
+// one thing about it over chat and it could be any of these: the batch
+// reference, the bank, the company paying, a supplier inside the file, or
+// the amount. Asking them which kind of thing they have is asking them to
+// know something they do not.
+//
+// Payees are matched with EXISTS rather than another join, so a batch of
+// forty lines stays one row instead of arriving forty times.
+function searchWhere(search, params) {
+  const q = String(search == null ? '' : search).trim();
+  if (!q) return null;
+  const like = `%${q}%`;
+  const cols = ['b.reference', 'b.file_name', 'ba.bank_name', 'ba.name',
+                'e.code', 'e.short_name'];
+  const parts = cols.map((c) => `${c} LIKE ?`);
+  params.push(...cols.map(() => like));
+  parts.push(`EXISTS (SELECT 1 FROM payment_batch_lines l
+                       WHERE l.batch_id = b.id
+                         AND (l.contact_name LIKE ? OR l.reference LIKE ?))`);
+  params.push(like, like);
+  // A total typed in, same as the Bills screen's box. "2000" should find the
+  // RM 2,000.00 file, and it is a number a person actually has to hand.
+  const amount = Number(q.replace(/,/g, ''));
+  if (Number.isFinite(amount) && /^[\d,.]+$/.test(q)) {
+    parts.push('b.total = ?');
+    params.push(amount);
+  }
+  return `(${parts.join(' OR ')})`;
+}
+
+// Shared by list() and countMatching() so the two can never disagree about
+// what matched — a count that does not match the rows under it is worse than
+// no count at all.
+function listWhere({ accountId, status, tenantId, includeTest, search }) {
   const where = ['b.account_id = ?'];
   const params = [accountId];
   if (!includeTest) where.push('b.test_mode = 0');
   if (status && status !== 'all') { where.push('b.status = ?'); params.push(status); }
   if (tenantId) { where.push('b.xero_tenant_id = ?'); params.push(tenantId); }
+  const s = searchWhere(search, params);
+  if (s) where.push(s);
+  return { where: where.join(' AND '), params };
+}
+
+const LIST_FROM = `FROM payment_batches b
+       JOIN bank_accounts ba ON ba.id = b.bank_account_id
+       LEFT JOIN entities e
+         ON e.account_id = b.account_id AND e.xero_tenant_id = b.xero_tenant_id`;
+
+function list(accountId, { status = null, tenantId = null, limit = 100, includeTest = true, search = null } = {}) {
+  const { where, params } = listWhere({ accountId, status, tenantId, includeTest, search });
   return db.query(
     `SELECT b.*, ba.name AS bank_account_name, ba.bank_name, ba.currency_code AS bank_currency,
             e.code AS entity_code, e.short_name AS entity_short
-       FROM payment_batches b
-       JOIN bank_accounts ba ON ba.id = b.bank_account_id
-       LEFT JOIN entities e
-         ON e.account_id = b.account_id AND e.xero_tenant_id = b.xero_tenant_id
-      WHERE ${where.join(' AND ')}
+       ${LIST_FROM}
+      WHERE ${where}
       ORDER BY b.created_at DESC, b.id DESC
       LIMIT ?`,
     [...params, Number(limit)]
   );
+}
+
+// How many batches match, ignoring the limit. The list is capped, and a
+// capped list with no count looks exactly like a complete one — which is how
+// somebody concludes their file is not there and goes looking in the bank
+// portal instead.
+async function countMatching(accountId, { status = null, tenantId = null, includeTest = true, search = null } = {}) {
+  const { where, params } = listWhere({ accountId, status, tenantId, includeTest, search });
+  const row = await db.getOne(`SELECT COUNT(*) AS n ${LIST_FROM} WHERE ${where}`, params);
+  return Number(row && row.n) || 0;
 }
 
 function getById(accountId, id) {
@@ -241,6 +294,6 @@ async function summary(accountId, { includeTest = true } = {}) {
 
 module.exports = {
   recordLinePayment, markLineReceipted, markReceiptAttached,
-  list, getById, lines, billsInLiveBatches, nextReference, create,
+  list, countMatching, getById, lines, billsInLiveBatches, nextReference, create,
   markDownloaded, markUploaded, markPosted, markPostFailed, cancel, summary, LIVE_STATUSES
 };

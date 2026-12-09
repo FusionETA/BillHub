@@ -2924,17 +2924,28 @@
       const [syncing, setSyncing] = useState(false);
       const [formats, setFormats] = useState([]);
       const [nonce, setNonce] = useState(0);
+      const [q, setQ] = useState('');
+      // What the server was last asked for. Typing is not a search: the list
+      // is several hundred batches and each one costs a query for its lines,
+      // so a request per keystroke would make the screen slower the more of
+      // the reference somebody types.
+      const [query, setQuery] = useState('');
       const reload = () => setNonce(n => n + 1);
+
+      useEffect(() => {
+        const t = setTimeout(() => setQuery(q.trim()), 250);
+        return () => clearTimeout(t);
+      }, [q]);
 
       useEffect(() => {
         let cancelled = false;
         setLoading(true);
-        api.get('/api/payments')
+        api.get('/api/payments' + (query ? '?q=' + encodeURIComponent(query) : ''))
           .then(d => { if (!cancelled) { setData(d); setError(null); } })
           .catch(e => { if (!cancelled) setError(e.message); })
           .finally(() => { if (!cancelled) setLoading(false); });
         return () => { cancelled = true; };
-      }, [nonce, refreshKey]);
+      }, [nonce, refreshKey, query]);
 
       useEffect(() => {
         api.get('/api/payments/formats').then(d => setFormats(d.formats || [])).catch(() => {});
@@ -3082,9 +3093,40 @@
           </div>
         </div>}
 
+        {/* The person who downloads the file is usually not the person who
+            made it, so they arrive knowing one thing about it — a reference
+            quoted in chat, the bank, the company, a supplier in it. One box
+            takes any of those. */}
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, marginBottom: 16, flexWrap: 'wrap' }}>
+          <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+            <input value={q} onChange={e => setQ(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Escape') setQ(''); }}
+              placeholder="Search reference, bank, company, payee, amount…"
+              style={{ width: 360, maxWidth: '100%', height: 38, border: '1.5px solid var(--border-default)', borderRadius: 999, padding: '0 34px 0 14px', fontFamily: 'var(--font-body)', fontSize: 13, fontWeight: 600, color: 'var(--text-body)', background: 'var(--surface-card)', outline: 'none' }}
+              onFocus={e => { e.target.style.borderColor = 'var(--color-primary)'; e.target.style.boxShadow = 'var(--ring)'; }}
+              onBlur={e => { e.target.style.borderColor = 'var(--border-default)'; e.target.style.boxShadow = 'none'; }} />
+            {q && <button onClick={() => setQ('')} title="Clear search (Esc)"
+              style={{ position: 'absolute', right: 10, border: 'none', background: 'none', cursor: 'pointer', fontSize: 16, lineHeight: 1, color: 'var(--text-muted)', padding: 2 }}>×</button>}
+          </div>
+          {/* Said whether searching or not, because the cap applies either
+              way and a truncated list looks exactly like a complete one. */}
+          {data && typeof data.matched === 'number' && <div style={{ fontSize: 13, color: 'var(--text-muted)' }}>
+            {data.matched === 0
+              ? 'No files match'
+              : data.shown < data.matched
+                ? <span><strong style={{ color: 'var(--text-heading)' }}>{data.shown}</strong> of {data.matched} files · newest first, narrow the search to see the rest</span>
+                : <span><strong style={{ color: 'var(--text-heading)' }}>{data.matched}</strong> file{data.matched === 1 ? '' : 's'}{query ? ' match' : ''}</span>}
+          </div>}
+        </div>
+
         {error
           ? <Placeholder tone="error" title="Could not load payment batches" message={error}
               action={<Button variant="outline" size="md" onClick={reload}>Try again</Button>} />
+          : (!loading && cards.length === 0 && query)
+            ? <Placeholder
+                title={'No files match "' + query + '"'}
+                message="Try the batch reference, the bank, the paying company, a supplier in the file, or the exact amount."
+                action={<Button variant="outline" size="md" onClick={() => setQ('')}>Clear search</Button>} />
           : (!loading && cards.length === 0)
             ? <Placeholder
                 title="No payment batches yet"

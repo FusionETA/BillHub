@@ -220,6 +220,60 @@ function check(name, ok, detail) {
   check('the same bill cannot go into a second live batch',
     reused.status === 400 && /already in batch PAY-0001/.test(reused.body.error), reused.body.error);
 
+  // The case this exists for: twenty-odd files a day across several banks,
+  // and the person downloading is not the person who made the batch. They
+  // arrive knowing one thing about it, and it is never the same kind of
+  // thing — a reference quoted in chat, a bank, a company, a supplier.
+  console.log('\nFinding a file');
+  const lines = await db.query('SELECT * FROM payment_batch_lines WHERE batch_id = ?', [batchId]);
+  const payee = lines[0].contact_name;
+  const find = async (q) => (await req('GET', '/api/payments?q=' + encodeURIComponent(q), { cookie })).body;
+
+  const byRef = await find('PAY-0001');
+  check('a file is found by its batch reference',
+    byRef.batchCards.length === 1 && byRef.batchCards[0].ref === 'PAY-0001', byRef.batchCards.map((c) => c.ref));
+  check('and the response says how many matched', byRef.matched === 1 && byRef.shown === 1, { m: byRef.matched, s: byRef.shown });
+
+  check('found by bank name', (await find('Maybank')).batchCards.length === 1);
+  check('found by part of the reference, any case',
+    (await find('pay-00')).batchCards.length === 1);
+
+  const byPayee = await find(payee);
+  check('found by a payee inside the file',
+    byPayee.batchCards.length === 1 && byPayee.batchCards[0].ref === 'PAY-0001', byPayee.batchCards.map((c) => c.ref));
+  // The payee match is an EXISTS, not a join. A join would return the batch
+  // once per matching line, and the screen would offer the same file twice —
+  // which on this screen means somebody uploads it to the bank twice. Tested
+  // on a real second line rather than trusting the SQL to read correctly.
+  const twin = { ...lines[0] };
+  delete twin.id;
+  // (batch_id, bill_id) is unique — one bill cannot be paid twice in a
+  // batch — so the twin stands for a second bill to the same supplier,
+  // which is the ordinary case this has to survive.
+  twin.bill_id = Number(lines[0].bill_id) + 1;
+  const cols = Object.keys(twin);
+  await db.execute(
+    `INSERT INTO payment_batch_lines (${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`,
+    cols.map((c) => twin[c])
+  );
+  const twoLines = await find(payee);
+  check('a file with two lines for the same payee is still listed once',
+    twoLines.batchCards.length === 1, twoLines.batchCards.map((c) => c.ref));
+  await db.execute('DELETE FROM payment_batch_lines WHERE batch_id = ? AND id > ?', [batchId, lines[0].id]);
+  check('the extra line was cleaned up',
+    (await db.query('SELECT id FROM payment_batch_lines WHERE batch_id = ?', [batchId])).length === lines.length);
+
+  const byAmount = await find(String(Number(row.total)));
+  check('found by its exact total', byAmount.batchCards.length === 1, byAmount.matched);
+
+  const miss = await find('zzzz-no-such-file');
+  check('a search that matches nothing says so rather than listing everything',
+    miss.batchCards.length === 0 && miss.matched === 0, miss.matched);
+
+  const unsearched = (await req('GET', '/api/payments', { cookie })).body;
+  check('with no search the list is unfiltered', unsearched.batchCards.length === 1 && unsearched.search === null,
+    { n: unsearched.batchCards.length, q: unsearched.search });
+
   console.log('\nThe file');
   const file = await req('GET', `/api/payments/batches/${batchId}/file`, { cookie, raw: true });
   check('the file downloads as CSV', file.status === 200 && /text\/csv/.test(file.headers['content-type']), file.headers['content-type']);
