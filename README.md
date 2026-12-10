@@ -209,6 +209,11 @@ characters each once encoded, which is nine kilobytes of query string. nginx
 refuses that with a **414** before Node sees the request, and the screen said
 only "Could not load bills".
 
+**Select all** in the contact picker makes this the ordinary case rather than
+the exception. "Everything except our own company" is a question the filter
+cannot put any other way, so people reach for it, and on an account with a
+contact per premises one press builds a filter of several hundred names.
+
 `POST /api/bills/search` is the same handler with the filter in the body. The
 browser builds the query string as before and falls back to the POST when the
 URL passes 4000 characters — half of nginx's 8k, because the limit covers the

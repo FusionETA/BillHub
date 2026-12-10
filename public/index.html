@@ -1096,6 +1096,32 @@
 
     // Multi-select over the connected Xero orgs. No selection means "all", which
     // is also what the API expects (an absent `entities` param).
+    // The row above a picker's list: what is picked, and the bulk actions.
+    // Shared by both pickers because they sit side by side, and a Select all
+    // that works in one but not the other is a worse surprise than neither
+    // having it.
+    //
+    // With a search active the button takes the filtered set rather than
+    // everything. A button that ignores the words you just typed is a trap,
+    // and pressing it while looking at three rows out of a hundred means
+    // those three.
+    //
+    // It hides once everything on the list is already picked, because at
+    // that point it does nothing and the only honest next action is Clear.
+    function PickerActions({ status, total, shownKeys, selected, onChange, searching }) {
+      const LINK = { border: 'none', background: 'none', fontSize: 12, fontWeight: 700, color: 'var(--text-link)', cursor: 'pointer', padding: 0 };
+      const addable = shownKeys.filter(k => !selected.includes(k));
+      return <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
+        <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{status}</span>
+        <span style={{ flex: 1 }} />
+        {addable.length > 0 && <button style={LINK}
+          onClick={() => onChange(Array.from(new Set(selected.concat(addable))))}>
+          {searching ? 'Add these ' + shownKeys.length : 'Select all ' + total}
+        </button>}
+        <button style={LINK} onClick={() => onChange([])}>Clear</button>
+      </div>;
+    }
+
     function EntityPicker({ entities, selected, onChange }) {
       const [open, setOpen] = useState(false);
       const [q, setQ] = useState('');
@@ -1118,11 +1144,11 @@
         {open && <div style={{ position: 'absolute', zIndex: 60, top: 'calc(100% + 6px)', left: 0, width: 340, maxWidth: '90vw', background: 'var(--surface-card)', border: '1px solid var(--border-subtle)', borderRadius: 12, boxShadow: 'var(--shadow-lg)', padding: 12 }}>
           <input autoFocus value={q} onChange={e => setQ(e.target.value)} placeholder="Search entities"
             style={{ width: '100%', height: 38, border: '1.5px solid var(--border-default)', borderRadius: 8, padding: '0 12px', fontFamily: 'var(--font-body)', fontSize: 13, fontWeight: 600, color: 'var(--text-body)', outline: 'none', marginBottom: 10 }} />
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
-            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{selected.length ? selected.length + ' selected' : 'All entities'}</span>
-            <span style={{ flex: 1 }} />
-            <button onClick={() => onChange([])} style={{ border: 'none', background: 'none', fontSize: 12, fontWeight: 700, color: 'var(--text-link)', cursor: 'pointer' }}>Clear</button>
-          </div>
+          <PickerActions
+            status={(selected.length ? selected.length + ' selected' : 'All entities')
+              + (q ? ' \u00b7 ' + shown.length + ' of ' + entities.length + ' shown' : '')}
+            total={entities.length} shownKeys={shown.map(e => e.tenantId)}
+            selected={selected} onChange={onChange} searching={Boolean(q)} />
           <div style={{ maxHeight: 260, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
             {shown.length === 0 && <div style={{ fontSize: 13, color: 'var(--text-muted)', padding: '8px 2px' }}>No entities match.</div>}
             {shown.map(e => (
@@ -1171,19 +1197,16 @@
         {open && <div style={{ position: 'absolute', zIndex: 60, top: 'calc(100% + 6px)', left: 0, width: 380, maxWidth: '90vw', background: 'var(--surface-card)', border: '1px solid var(--border-subtle)', borderRadius: 12, boxShadow: 'var(--shadow-lg)', padding: 12 }}>
           <input autoFocus value={q} onChange={e => setQ(e.target.value)} placeholder="Search contacts"
             style={{ width: '100%', height: 38, border: '1.5px solid var(--border-default)', borderRadius: 8, padding: '0 12px', fontFamily: 'var(--font-body)', fontSize: 13, fontWeight: 600, color: 'var(--text-body)', outline: 'none', marginBottom: 10 }} />
-          <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8 }}>
-            <span style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-              {selected.length ? selected.length + ' selected' : 'All contacts'}
-              {q && ' · ' + shown.length + ' of ' + base.length + ' shown'}
-            </span>
-            <span style={{ flex: 1 }} />
-            {/* Selecting the filtered set is the whole point of searching for
-                "BIRD NEST" when the same supplier is spelled three ways. */}
-            {q && shown.length > 0 && <button
-              onClick={() => onChange(Array.from(new Set(selected.concat(shown.map(c => c.name)))))}
-              style={{ border: 'none', background: 'none', fontSize: 12, fontWeight: 700, color: 'var(--text-link)', cursor: 'pointer' }}>Add these {shown.length}</button>}
-            <button onClick={() => onChange([])} style={{ border: 'none', background: 'none', fontSize: 12, fontWeight: 700, color: 'var(--text-link)', cursor: 'pointer' }}>Clear</button>
-          </div>
+          {/* Select all, then untick the one or two you do not want — which is
+              how you ask for "everything except our own company", a question
+              the filter cannot otherwise express. Searching first narrows
+              what the button takes, so "BIRD NEST" spelled three ways is
+              still one press. */}
+          <PickerActions
+            status={(selected.length ? selected.length + ' selected' : 'All contacts')
+              + (q ? ' \u00b7 ' + shown.length + ' of ' + base.length + ' shown' : '')}
+            total={base.length} shownKeys={shown.map(c => c.name)}
+            selected={selected} onChange={onChange} searching={Boolean(q)} />
           <div style={{ maxHeight: 260, overflow: 'auto', display: 'flex', flexDirection: 'column', gap: 8 }}>
             {shown.length === 0 && <div style={{ fontSize: 13, color: 'var(--text-muted)', padding: '8px 2px' }}>No contacts match.</div>}
             {shown.map(c => (
