@@ -844,6 +844,31 @@ timer runs the same sweep every `RECHARGE_INTERVAL_MINUTES` (20) as the
 safety net, because the in-process trigger is lost to a restart or a minute
 of Xero being unreachable.
 
+### Which bills the sweep looks at
+
+The queue is read newest-first with a limit, ordered by **when a bill was
+marked paid here** — not by the payment date typed into the dialog. Those come
+apart whenever an invoice arrives late: finance enters the date the money
+actually left, which can be weeks earlier.
+
+Ordering on the payment date put such a bill behind every bill paid since, and
+past the limit it was never read. Nothing failed and nothing errored — the
+recharge simply never happened. The window also only grew, because a bill no
+rule covers never gets a run to take it out of the query. One rent recharge was
+missed this way for seventeen days and read, reasonably, as an e-invoice
+deadline problem.
+
+Correcting the order left a backlog the old one had stranded. Posting all of it
+at once would recharge bills finance had already settled by hand, so the
+automatic sweep takes a floor: it acts only on bills marked paid on or after
+`RECHARGE_SWEEP_FROM` (defaulting to the date of the fix). The backlog stays
+listed on the Recharge tab, to be released by somebody who knows which were
+handled manually. Set the variable empty to remove the floor once that call has
+been made.
+
+The floor applies only to automatic posting. The tab passes no floor and shows
+everything.
+
 Both can arrive at once, so the sweep claims its account **synchronously**,
 before its first `await`. Checking a flag and then awaiting anything before
 setting it leaves both callers past the guard, which is the whole failure it
