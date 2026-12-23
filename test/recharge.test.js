@@ -1241,6 +1241,53 @@ async function makeBill(tenant, { ref, supplier, total, address = null, paid = t
     !after.body.suggestions.some((x) => x.reference === 'TNB-LINE-0826'),
     after.body.suggestions.map((s) => s.reference));
 
+  // A bill paid weeks before anyone marked it paid here. Finance chases the
+  // invoice, it arrives late, and the payment date typed into the dialog is
+  // the day the money actually left — long before the click.
+  //
+  // The queue is read newest-first with a LIMIT, so whichever date it sorts
+  // on decides what is ever looked at. On fully_paid_on this bill sorts to
+  // where the money moved and sits behind every bill paid since; a bill no
+  // rule covers never gets a run to take it out of the way, so that window
+  // only grows and the bill is never read. Nothing errors. The recharge
+  // simply never happens, which is the worst way for it to not happen.
+  console.log('\nA bill marked paid long after its payment date');
+  const rch = require('../billhub/recharge');
+  const promptly = await makeBill(abm.tenantId, {
+    ref: 'PROMPT-1226', supplier: 'Tenaga Nasional Berhad', total: 300,
+    address: null, lines: ['Electricity ' + KILANG + ' Dec 2026'], paidOn: '2026-12-20'
+  });
+  const lateMarked = await makeBill(abm.tenantId, {
+    ref: 'LATE-MARK-1226', supplier: 'Tenaga Nasional Berhad', total: 900,
+    address: null, lines: ['Electricity ' + KILANG + ' Jan 2026'], paidOn: '2026-01-05'
+  });
+  // Marked paid weeks apart. The backdated bill is the one marked paid most
+  // recently — and on the old ordering, the one buried deepest.
+  await db.execute("UPDATE bills SET marked_paid_at = '2026-12-01 09:00:00' WHERE id = ?", [promptly]);
+
+  const queue = await rch.candidateBills(1, { limit: 1 });
+  check('the queue is read by when a bill was marked paid, not by its payment date',
+    queue.length === 1 && queue[0].id === lateMarked, queue.map((b) => b.reference));
+
+  const suggested = (await req('GET', '/api/recharge/suggestions', { cookie }))
+    .body.suggestions.map((x) => x.reference);
+  check('so a bill marked paid late is still recharged',
+    suggested.includes('LATE-MARK-1226'), suggested);
+
+  // The floor only the automatic sweep passes. Correcting the order above
+  // would otherwise post every recharge the old order had stranded, in one
+  // burst across every company — and finance may already have settled some
+  // of those by hand.
+  const flooredIds = (await rch.candidateBills(1, { limit: 50, markedPaidSince: '2026-12-10' }))
+    .map((b) => b.id);
+  check('the sweep floor keeps the stranded backlog out',
+    flooredIds.includes(lateMarked) && !flooredIds.includes(promptly), flooredIds.length);
+  const openIds = (await rch.candidateBills(1, { limit: 50 })).map((b) => b.id);
+  check('and the tab, which passes no floor, still shows both',
+    openIds.includes(lateMarked) && openIds.includes(promptly));
+
+  await db.execute('DELETE FROM bills WHERE id IN (?,?)', [lateMarked, promptly]);
+
   console.log('\nEditing a rule');
   const moved = await req('PATCH', '/api/recharge/text-rules/' + rule.body.rule.id, {
     cookie, body: { ownerTenantId: kk.tenantId }

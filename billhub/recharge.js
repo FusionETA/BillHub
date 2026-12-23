@@ -1381,7 +1381,7 @@ async function postRun(accountId, runId) {
 // cannot be recharged — planRun refuses them — so there is no sense reading
 // them, and a dead tenant's orphaned bills would otherwise cost a failing
 // Xero call each.
-async function candidateBills(accountId, { limit = 200, billIds = null, supplier = null, tenantId = null } = {}) {
+async function candidateBills(accountId, { limit = 200, billIds = null, supplier = null, tenantId = null, markedPaidSince = null } = {}) {
   const wazzocrAccountId = await grantSource.connectionsAccountId(accountId);
   const live = (await entities.listByAccount(accountId, wazzocrAccountId)).map((e) => e.xero_tenant_id);
   if (!live.length) return [];
@@ -1417,6 +1417,18 @@ async function candidateBills(accountId, { limit = 200, billIds = null, supplier
     where.push('b.xero_tenant_id = ?');
     params.push(tenantId);
   }
+  // A floor on what the automatic sweep will act on, so switching the order
+  // below to marked_paid_at does not also post every recharge that the old
+  // order had left behind. Those are real and still owed, but they appear on
+  // the Recharge tab to be actioned deliberately rather than arriving in a
+  // burst across twenty companies — some may already have been settled by
+  // hand, and a recharge on top of that bills an outlet twice.
+  //
+  // The tab passes nothing and sees everything; only sweep() passes this.
+  if (markedPaidSince) {
+    where.push('b.marked_paid_at >= ?');
+    params.push(markedPaidSince);
+  }
   // An organisation switched off in Settings is not synced and not shown, so
   // it must not be recharged either — its bills would otherwise be suggested
   // from a list nobody can see them in.
@@ -1428,7 +1440,16 @@ async function candidateBills(accountId, { limit = 200, billIds = null, supplier
        FROM bills b
        LEFT JOIN entities e ON e.account_id = b.account_id AND e.xero_tenant_id = b.xero_tenant_id
       WHERE ${where.join(' AND ')}
-      ORDER BY b.fully_paid_on DESC, b.bill_date DESC LIMIT ?`,
+      -- Ordered by when the bill was marked paid HERE, not by the payment
+      -- date typed into the dialog. A recharge follows from the act of
+      -- marking paid, so that is when it joins the queue.
+      --
+      -- fully_paid_on was the wrong key: a bill paid on the 5th but only
+      -- marked paid on the 22nd sorts as the 5th, behind every bill paid
+      -- since. Past the LIMIT it is never read, and because a bill no rule
+      -- covers never gets a run to exclude it, the window ahead of it only
+      -- ever grows. The recharge did not fail — it was never looked at.
+      ORDER BY b.marked_paid_at DESC, b.id DESC LIMIT ?`,
     [...params, Number(limit)]
   );
 }
@@ -1436,11 +1457,11 @@ async function candidateBills(accountId, { limit = 200, billIds = null, supplier
 // Paid bills a rule says belong somewhere else, which have not been
 // recharged yet. This is the whole point of rules: surfacing what is owed
 // between companies before somebody has to remember it.
-async function suggestions(accountId, { limit = 50 } = {}) {
+async function suggestions(accountId, { limit = 50, markedPaidSince = null } = {}) {
   const rules = await loadRules(accountId);
   if (!rules.text.length) return [];
 
-  const candidates = await candidateBills(accountId, { limit: Math.max(limit * 4, 200) });
+  const candidates = await candidateBills(accountId, { limit: Math.max(limit * 4, 200), markedPaidSince });
   const out = [];
 
   for (const bill of candidates) {
@@ -1512,7 +1533,11 @@ async function sweep(accountId, { limit = 50 } = {}) {
     // recharge: the two documents a recharge posts are DRAFTS, which is
     // exactly what somebody turning this switch on wants to inspect.
 
-    const pending = await suggestions(id, { limit });
+    // Bills marked paid before this are listed on the Recharge tab but not
+    // posted automatically. Set when the ordering above was corrected, so
+    // the backlog that the old ordering stranded is released by a person
+    // who knows which of them finance already handled by hand.
+    const pending = await suggestions(id, { limit, markedPaidSince: SWEEP_FROM });
     let posted = 0;
     let failed = 0;
     for (const p of pending) {
@@ -1542,6 +1567,20 @@ async function sweep(accountId, { limit = 50 } = {}) {
     sweeping.delete(id);
   }
 }
+
+// The day candidateBills was corrected to order by marked_paid_at. Bills
+// marked paid before it were stranded by the old ordering and are NOT posted
+// automatically: they show on the Recharge tab instead, because some have
+// already been settled by hand and a recharge on top of that bills an outlet
+// twice.
+//
+// Defaulted in code rather than left to an env var. Forgetting to set one
+// would release the whole backlog in a burst across every company, which is
+// the exact thing this exists to prevent — so the safe value is the one you
+// get by doing nothing. RECHARGE_SWEEP_FROM overrides it, and setting it empty
+// removes the floor deliberately, once somebody has decided what to do with
+// the bills behind it.
+const SWEEP_FROM = (process.env.RECHARGE_SWEEP_FROM ?? '2026-12-23').trim() || null;
 
 // Called where a bill becomes paid. Deliberately not awaited by the payment:
 // a batch of two hundred bills would hold the request open for four hundred
